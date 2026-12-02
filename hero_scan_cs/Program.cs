@@ -63,6 +63,9 @@ internal static class Program
     static long _throttleUntilMs;
     static readonly object PrintLock = new();
     static readonly object ThrottleLock = new();
+    static Stream StdoutStream = null!;
+    static long _lastFlushMs;
+    static int _unflushedLines;
 
     // --------------------------------------------------------
     // 请求成分统计（跑完打到 stderr，用于定位瓶颈）
@@ -105,9 +108,15 @@ internal static class Program
             : HttpVersion.Version11;
 
         Gate = new SemaphoreSlim(threads, threads);
+        StdoutStream = Console.OpenStandardOutput();
+        _lastFlushMs = Environment.TickCount64;
 
+        // 显式关闭系统代理（UseProxy = false）：
+        // image.smoba.qq.com 是国内腾讯 CDN，绕开本机 HTTP 代理端口中转开销，
+        // 同时也避免用户开启「全局代理」时把 3600+ 请求误发往海外节点
         Http = new HttpClient(new SocketsHttpHandler
         {
+            UseProxy = false,
             MaxConnectionsPerServer = threads,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -141,10 +150,14 @@ internal static class Program
         var sw = Stopwatch.StartNew();
 
         int count = end >= start ? end - start + 1 : 0;
+        // LPT（最长处理时间优先）关键路径调度：
+        // 仍然 100% 扫描 start~end 全部英雄号，但把活跃英雄密集号段排在第一波派发，
+        // 让真实英雄在首个 RTT 内同时命中 00 槽并扇出 01~19 槽，消除队尾并发饥饿
+        int[] orderedIds = BuildCriticalPathOrder(start, count);
         var tasks = new Task[count];
         for (int i = 0; i < count; i++)
         {
-            int id = start + i;
+            int id = orderedIds[i];
             tasks[i] = ScanAndEmitAsync(id, skinStart, skinEnd);
         }
 
@@ -154,10 +167,12 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            FlushStdout();
             Console.Error.WriteLine("hero task fault: " + ex.Message);
             return 1;
         }
 
+        FlushStdout();
         sw.Stop();
 
         string ts = DateTimeOffset.UtcNow
@@ -554,6 +569,49 @@ internal static class Program
         }
     }
 
+    static bool IsPriorityHeroBand(int heroId) =>
+        (heroId >= 100 && heroId <= 220) ||
+        (heroId >= 305 && heroId <= 320) ||
+        (heroId >= 500 && heroId <= 670);
+
+    static int[] BuildCriticalPathOrder(int start, int count)
+    {
+        if (count <= 0) return Array.Empty<int>();
+        var ids = new int[count];
+        int writeIdx = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            int id = start + i;
+            if (IsPriorityHeroBand(id))
+            {
+                ids[writeIdx++] = id;
+            }
+        }
+        for (int i = 0; i < count; i++)
+        {
+            int id = start + i;
+            if (!IsPriorityHeroBand(id))
+            {
+                ids[writeIdx++] = id;
+            }
+        }
+        return ids;
+    }
+
+    static void FlushStdout()
+    {
+        lock (PrintLock)
+        {
+            if (_unflushedLines > 0)
+            {
+                StdoutStream.Flush();
+                _unflushedLines = 0;
+                _lastFlushMs = Environment.TickCount64;
+            }
+        }
+    }
+
     static void Emit(HeroResult hero)
     {
         var buffer = new ArrayBufferWriter<byte>(256);
@@ -575,12 +633,21 @@ internal static class Program
             writer.WriteEndObject();
         }
 
-        string line = Encoding.UTF8.GetString(buffer.WrittenSpan);
+        var nl = buffer.GetSpan(1);
+        nl[0] = (byte)'\n';
+        buffer.Advance(1);
 
         lock (PrintLock)
         {
-            Console.Out.WriteLine(line);
-            Console.Out.Flush();
+            StdoutStream.Write(buffer.WrittenSpan);
+            _unflushedLines++;
+            long now = Environment.TickCount64;
+            if (now - _lastFlushMs >= 40 || _unflushedLines >= 32 || hero.Failed > 0)
+            {
+                StdoutStream.Flush();
+                _unflushedLines = 0;
+                _lastFlushMs = now;
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
-using System.Xml.Linq;
+using System.Text;
+using System.Xml;
 
 namespace SkinViewer;
 
@@ -37,6 +38,14 @@ internal sealed class SheetDiff
 
 internal static class XlsxParser
 {
+    private static readonly XmlReaderSettings XmlSettings = new()
+    {
+        DtdProcessing = DtdProcessing.Ignore,
+        IgnoreComments = true,
+        IgnoreProcessingInstructions = true,
+        CloseInput = false,
+    };
+
     public static bool IsValidXlsx(byte[] data)
     {
         if (data is null || data.Length < 1024) return false;
@@ -64,43 +73,43 @@ internal static class XlsxParser
     {
         using var zip = new ZipArchive(new MemoryStream(xlsxBytes), ZipArchiveMode.Read);
 
-        // 1) 读取可选的 sharedStrings.xml（Excel 保存时用；openpyxl 保存时常用 inlineStr）
+        // 1) 单向流式读取可选的 sharedStrings.xml（零 DOM 树分配）
         var sharedStrings = new List<string>();
         var ssEntry = zip.GetEntry("xl/sharedStrings.xml")
             ?? zip.Entries.FirstOrDefault(e => string.Equals(e.FullName.TrimStart('/'), "xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase));
         if (ssEntry is not null)
         {
             using var ssStream = ssEntry.Open();
-            var ssDoc = XDocument.Load(ssStream);
-            XNamespace ns = ssDoc.Root?.Name.Namespace ?? XNamespace.None;
-            foreach (var si in ssDoc.Descendants(ns + "si"))
-            {
-                string val = string.Concat(si.Descendants(ns + "t").Select(t => t.Value));
-                sharedStrings.Add(val);
-            }
+            ParseSharedStringsStreaming(ssStream, sharedStrings);
         }
 
-        // 2) 读取第一个工作表 XML
+        // 2) 单向流式读取第一个工作表 XML
         var sheetEntry = zip.GetEntry("xl/worksheets/sheet1.xml")
             ?? zip.Entries.FirstOrDefault(e => e.FullName.TrimStart('/').StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)
                                             && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidDataException("Excel 内未找到工作表 XML。");
 
         using var sheetStream = sheetEntry.Open();
-        var doc = XDocument.Load(sheetStream);
-        XNamespace mainNs = doc.Root?.Name.Namespace ?? XNamespace.None;
+        using var reader = XmlReader.Create(sheetStream, XmlSettings);
 
         var skinNameCols = new Dictionary<int, int>();
         var lmCols = new Dictionary<int, int>();
-        var skins = new Dictionary<(int, int), SkinRecord>();
-        var heroNames = new Dictionary<int, string>();
+        int[] sortedSkinIds = Array.Empty<int>();
+        var skins = new Dictionary<(int, int), SkinRecord>(1024);
+        var heroNames = new Dictionary<int, string>(160);
+        var rowCells = new Dictionary<int, (string Value, bool IsNumericCell)>(48);
+
         int heroCount = 0;
         SkinRecord? latest = null;
         bool headerParsed = false;
 
-        foreach (var rowEl in doc.Descendants(mainNs + "row"))
+        while (reader.Read())
         {
-            var rowCells = ReadRowCells(rowEl, mainNs, sharedStrings);
+            if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "row")
+                continue;
+
+            rowCells.Clear();
+            ReadRowCellsStreaming(reader, sharedStrings, rowCells);
             if (rowCells.Count == 0) continue;
 
             if (!headerParsed)
@@ -111,25 +120,24 @@ internal static class XlsxParser
                     string h = cell.Value.Trim();
                     if (h.EndsWith("-皮肤名", StringComparison.Ordinal))
                     {
-                        if (int.TryParse(h.Split('-')[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
+                        if (int.TryParse(h.AsSpan(0, h.IndexOf('-')), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
                             skinNameCols[sid] = colIdx;
                     }
                     else if (h.EndsWith("-Last-Modified", StringComparison.Ordinal))
                     {
-                        if (int.TryParse(h.Split('-')[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
+                        if (int.TryParse(h.AsSpan(0, h.IndexOf('-')), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
                             lmCols[sid] = colIdx;
                     }
                 }
+                sortedSkinIds = lmCols.Keys.OrderBy(k => k).ToArray();
                 continue;
             }
 
             if (!rowCells.TryGetValue(0, out var hidCell) ||
-                !int.TryParse(hidCell.Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int heroId))
+                !int.TryParse(hidCell.Value.AsSpan().Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int heroId))
             {
                 continue;
             }
-
-            string heroName = rowCells.TryGetValue(1, out var hnCell) ? hnCell.Value.Trim() : "";
 
             // 与扫描器口径保持一致：00 原皮槽有 Last-Modified 才算已上线英雄
             if (lmCols.TryGetValue(0, out int firstLmCol))
@@ -140,11 +148,15 @@ internal static class XlsxParser
                 }
             }
 
+            string heroName = rowCells.TryGetValue(1, out var hnCell) ? hnCell.Value.Trim() : "";
             heroCount++;
-            heroNames[heroId] = string.IsNullOrEmpty(heroName) ? $"{heroId:D3}" : heroName;
+            string resolvedHeroName = string.IsNullOrEmpty(heroName) ? $"{heroId:D3}" : heroName;
+            heroNames[heroId] = resolvedHeroName;
 
-            foreach (var (sid, lmCol) in lmCols.OrderBy(kv => kv.Key))
+            for (int i = 0; i < sortedSkinIds.Length; i++)
             {
+                int sid = sortedSkinIds[i];
+                int lmCol = lmCols[sid];
                 if (!rowCells.TryGetValue(lmCol, out var lmCell) || string.IsNullOrWhiteSpace(lmCell.Value))
                     continue;
 
@@ -155,7 +167,7 @@ internal static class XlsxParser
                     sname = snCell.Value.Trim();
                 }
 
-                var rec = new SkinRecord(heroId, heroNames[heroId], sid, sname, lm);
+                var rec = new SkinRecord(heroId, resolvedHeroName, sid, sname, lm);
                 skins[(heroId, sid)] = rec;
 
                 if (latest is null || string.CompareOrdinal(rec.LastModified, latest.LastModified) > 0)
@@ -226,6 +238,140 @@ internal static class XlsxParser
         return diff;
     }
 
+    private static void ParseSharedStringsStreaming(Stream ssStream, List<string> sharedStrings)
+    {
+        using var reader = XmlReader.Create(ssStream, XmlSettings);
+        var sb = new StringBuilder(64);
+
+        while (reader.Read())
+        {
+            if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "si")
+                continue;
+
+            if (reader.IsEmptyElement)
+            {
+                sharedStrings.Add(string.Empty);
+                continue;
+            }
+
+            sb.Clear();
+            ReadRichTextContainer(reader, "si", sb);
+            sharedStrings.Add(sb.ToString());
+        }
+    }
+
+    private static void ReadRichTextContainer(XmlReader reader, string containerLocalName, StringBuilder sb)
+    {
+        bool moved = reader.Read();
+        while (moved)
+        {
+            if (reader.NodeType == XmlNodeType.Element)
+            {
+                if (reader.LocalName == "rPh")
+                {
+                    // 跳过拼音注音节点（Skip 会直接停在下一个兄弟节点上，无需再调 Read）
+                    if (!reader.IsEmptyElement)
+                    {
+                        reader.Skip();
+                        continue;
+                    }
+                }
+                else if (reader.LocalName == "t" && !reader.IsEmptyElement)
+                {
+                    // ReadElementContentAsString 读取完当前 <t> 后已停在下一节点上
+                    sb.Append(reader.ReadElementContentAsString());
+                    continue;
+                }
+            }
+            else if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == containerLocalName)
+            {
+                return;
+            }
+
+            moved = reader.Read();
+        }
+    }
+
+    private static void ReadRowCellsStreaming(
+        XmlReader reader,
+        List<string> sharedStrings,
+        Dictionary<int, (string Value, bool IsNumericCell)> cells)
+    {
+        if (reader.IsEmptyElement) return;
+
+        int nextCol = 0;
+        var inlineSb = new StringBuilder(32);
+
+        while (reader.Read())
+        {
+            if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "row")
+                return;
+
+            if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "c")
+                continue;
+
+            string? cellRef = reader.GetAttribute("r");
+            string? cellType = reader.GetAttribute("t");
+            int colIdx = cellRef is not null ? ParseColumnIndex(cellRef) : nextCol;
+            nextCol = colIdx + 1;
+
+            if (reader.IsEmptyElement)
+                continue;
+
+            string value = "";
+            bool isNumeric = false;
+
+            bool innerMoved = reader.Read();
+            while (innerMoved)
+            {
+                if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "c")
+                    break;
+
+                if (reader.NodeType == XmlNodeType.Element)
+                {
+                    if (cellType == "inlineStr" && reader.LocalName == "is")
+                    {
+                        if (!reader.IsEmptyElement)
+                        {
+                            inlineSb.Clear();
+                            ReadRichTextContainer(reader, "is", inlineSb);
+                            value = inlineSb.ToString();
+                        }
+                    }
+                    else if (reader.LocalName == "v" && !reader.IsEmptyElement)
+                    {
+                        string rawVal = reader.ReadElementContentAsString();
+                        if (cellType == "s")
+                        {
+                            if (int.TryParse(rawVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
+                                && (uint)idx < (uint)sharedStrings.Count)
+                            {
+                                value = sharedStrings[idx];
+                            }
+                        }
+                        else if (cellType == "str")
+                        {
+                            value = rawVal;
+                        }
+                        else
+                        {
+                            value = rawVal;
+                            isNumeric = string.IsNullOrEmpty(cellType) || cellType == "n";
+                        }
+                        continue;
+                    }
+                }
+
+                innerMoved = reader.Read();
+            }
+
+            if (!string.IsNullOrEmpty(value))
+            {
+                cells[colIdx] = (value, isNumeric);
+            }
+        }
+    }
+
     private static string NormalizeLastModified((string Value, bool IsNumericCell) cell)
     {
         string raw = cell.Value.Trim();
@@ -240,60 +386,6 @@ internal static class XlsxParser
             catch { }
         }
         return raw;
-    }
-
-    private static Dictionary<int, (string Value, bool IsNumericCell)> ReadRowCells(
-        XElement rowEl,
-        XNamespace ns,
-        List<string> sharedStrings)
-    {
-        var cells = new Dictionary<int, (string Value, bool IsNumericCell)>();
-        int nextCol = 0;
-
-        foreach (var c in rowEl.Elements(ns + "c"))
-        {
-            string? cellRef = c.Attribute("r")?.Value;
-            int colIdx = cellRef is not null ? ParseColumnIndex(cellRef) : nextCol;
-            nextCol = colIdx + 1;
-
-            string? cellType = c.Attribute("t")?.Value;
-            string value = "";
-            bool isNumeric = false;
-
-            if (cellType == "inlineStr")
-            {
-                var isEl = c.Element(ns + "is");
-                if (isEl is not null)
-                {
-                    value = string.Concat(isEl.Descendants(ns + "t").Select(t => t.Value));
-                }
-            }
-            else if (cellType == "s")
-            {
-                string? rawIdx = c.Element(ns + "v")?.Value;
-                if (int.TryParse(rawIdx, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
-                    && idx >= 0 && idx < sharedStrings.Count)
-                {
-                    value = sharedStrings[idx];
-                }
-            }
-            else if (cellType == "str")
-            {
-                value = c.Element(ns + "v")?.Value ?? "";
-            }
-            else
-            {
-                value = c.Element(ns + "v")?.Value ?? "";
-                isNumeric = string.IsNullOrEmpty(cellType) || cellType == "n";
-            }
-
-            if (!string.IsNullOrEmpty(value))
-            {
-                cells[colIdx] = (value, isNumeric);
-            }
-        }
-
-        return cells;
     }
 
     private static int ParseColumnIndex(string cellRef)

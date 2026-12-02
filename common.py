@@ -34,6 +34,20 @@ HERO_LIST_URL = "https://pvp.qq.com/web201605/js/herolist.json"
 SKIN_START = 0
 SKIN_END = 19
 
+# 国内腾讯接口直连 opener：绕过系统 HTTP 代理，避免本地代理转发开销与全局代理误走海外
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def is_priority_hero_band(hero_id):
+
+    """已知活跃英雄密集号段（LPT 关键路径调度时优先派发，不跳过其余号段）"""
+
+    return (
+        (100 <= hero_id <= 220)
+        or (305 <= hero_id <= 320)
+        or (500 <= hero_id <= 670)
+    )
+
 
 def skin_image_url(hero_id, skin_id):
 
@@ -143,7 +157,7 @@ def fetch_herolist_data(timeout=8):
         HERO_LIST_URL,
         headers={"User-Agent": "Mozilla/5.0"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
         content = resp.read()
 
     try:

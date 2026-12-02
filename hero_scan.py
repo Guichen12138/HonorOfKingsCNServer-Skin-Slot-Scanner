@@ -18,6 +18,7 @@ from common import (
     SKIN_END,
     SKIN_START,
     fetch_official_hero_names as _common_fetch_hero_names,
+    is_priority_hero_band,
     parse_header_columns,
     skin_image_url,
 )
@@ -102,6 +103,8 @@ def get_session():
 
         requests = _get_requests()
         session = requests.Session()
+        # 国内腾讯 CDN 直连，不读系统/环境变量 HTTP 代理
+        session.trust_env = False
 
         session.headers.update({
             "User-Agent": "Mozilla/5.0",
@@ -444,10 +447,14 @@ def scan_with_python(total_heroes):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=THREADS)
 
     try:
-        # 第一波：并发探测所有英雄的 00 槽
+        # 第一波：并发探测所有英雄的 00 槽（活跃英雄号段优先派发，消除队尾并发饥饿）
+        ordered_hero_ids = sorted(
+            range(HERO_START, HERO_END + 1),
+            key=lambda hid: (0 if is_priority_hero_band(hid) else 1, hid),
+        )
         pending = {
             executor.submit(check_skin, hero_id, SKIN_START): (hero_id, "first", SKIN_START)
-            for hero_id in range(HERO_START, HERO_END + 1)
+            for hero_id in ordered_hero_ids
         }
 
         while pending:

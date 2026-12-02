@@ -531,7 +531,7 @@ internal sealed class ViewerForm : Form
             var localSnap = RefreshLocalSummary();
             byte[]? localBytes = File.Exists(_excelPath) ? await File.ReadAllBytesAsync(_excelPath, ct) : null;
 
-            var excelTask = UpdateService.FetchLatestExcelAsync(ct);
+            var excelTask = UpdateService.FetchLatestExcelAsync(localBytes, localSnap, ct);
             var appTask = UpdateService.CheckViewerUpdateAsync(ct);
 
             await Task.WhenAll(excelTask, appTask);
@@ -561,9 +561,6 @@ internal sealed class ViewerForm : Form
             var remote = await excelTask;
             AppendLog($"[{DateTime.Now:HH:mm:ss}] 已通过「{remote.SourceName}」获取线上表格（共 {remote.RemoteSheet.HeroCount} 位英雄 · {remote.RemoteSheet.SkinCount} 款皮肤）");
 
-            bool bytesDiffer = localBytes is null
-                || !string.Equals(UpdateService.Sha256Hex(localBytes), UpdateService.Sha256Hex(remote.RemoteBytes), StringComparison.Ordinal);
-
             if (localSnap is null)
             {
                 _pendingExcelBytes = remote.RemoteBytes;
@@ -571,8 +568,15 @@ internal sealed class ViewerForm : Form
                 SetPill("待下载初始表", "update");
                 AppendLog("本地尚无 hero_skin_scan.xlsx，请点击上方绿色「更新本地 Excel 表格」按钮保存。");
             }
+            else if (remote.IsIdenticalToLocal)
+            {
+                SetPill(_pendingAppUpdate is not null ? "程序有更新" : "已是最新", _pendingAppUpdate is not null ? "update" : "ok");
+                AppendLog("结论：本地 Excel 表格与仓库最新版本完全一致（SHA256 校验相同），暂无新皮肤更新。");
+            }
             else
             {
+                bool bytesDiffer = localBytes is null
+                    || !string.Equals(UpdateService.Sha256Hex(localBytes), UpdateService.Sha256Hex(remote.RemoteBytes), StringComparison.Ordinal);
                 var diff = XlsxParser.Compare(localSnap, remote.RemoteSheet);
                 if (!diff.HasAnyChange && !bytesDiffer)
                 {

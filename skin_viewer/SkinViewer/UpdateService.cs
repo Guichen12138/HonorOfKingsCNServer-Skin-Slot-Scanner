@@ -11,7 +11,8 @@ internal sealed record ExcelRemoteCheckResult(
     byte[] RemoteBytes,
     string SourceName,
     string? CommitSha,
-    SheetSnapshot RemoteSheet);
+    SheetSnapshot RemoteSheet,
+    bool IsIdenticalToLocal = false);
 
 internal sealed record ViewerUpdateInfo(
     string Version,
@@ -48,11 +49,15 @@ internal static class UpdateService
     }
 
     // --------------------------------------------------------
-    // 1. 拉取仓库最新 hero_skin_scan.xlsx（多源实时防缓存）
+    // 1. 拉取仓库最新 hero_skin_scan.xlsx（Happy Eyeballs 多源阶梯竞速 + SHA256 短路）
     // --------------------------------------------------------
 
-    public static async Task<ExcelRemoteCheckResult> FetchLatestExcelAsync(CancellationToken ct = default)
+    public static async Task<ExcelRemoteCheckResult> FetchLatestExcelAsync(
+        byte[]? localBytes = null,
+        SheetSnapshot? localSnapshot = null,
+        CancellationToken ct = default)
     {
+        string? localHash = localBytes is not null ? Sha256Hex(localBytes) : null;
         string? latestSha = await TryResolveLatestBranchShaAsync(ct);
         string refOrSha = !string.IsNullOrEmpty(latestSha) ? latestSha : AppConfig.RepoBranch;
         long buster = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -79,93 +84,171 @@ internal static class UpdateService
             "jsDelivr 分支源",
             $"https://cdn.jsdelivr.net/gh/{AppConfig.RepoOwner}/{AppConfig.RepoName}@{AppConfig.RepoBranch}/{AppConfig.ExcelFileName}"));
 
-        var errors = new List<string>();
-
-        foreach (var (name, url) in sources)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-
-                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (!resp.IsSuccessStatusCode)
+        var candidates = sources
+            .Select<(string Name, string Url), (string Label, Func<CancellationToken, Task<ExcelRemoteCheckResult>> Factory)>(src =>
+            (
+                src.Name,
+                async token =>
                 {
-                    errors.Add($"{name}: HTTP {(int)resp.StatusCode}");
-                    continue;
+                    using var req = new HttpRequestMessage(HttpMethod.Get, src.Url);
+                    req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+
+                    using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
+                    }
+
+                    byte[] bytes = await resp.Content.ReadAsByteArrayAsync(token);
+                    if (!XlsxParser.IsValidXlsx(bytes))
+                    {
+                        throw new InvalidDataException("返回内容不是有效的 xlsx 文件");
+                    }
+
+                    // SHA256 短路：若与本地文件完全一致，直接复用已解析的本地快照，省掉重复 XML 解析与全表 Diff
+                    if (localHash is not null
+                        && localSnapshot is not null
+                        && string.Equals(localHash, Sha256Hex(bytes), StringComparison.Ordinal))
+                    {
+                        return new ExcelRemoteCheckResult(bytes, src.Name, latestSha, localSnapshot, IsIdenticalToLocal: true);
+                    }
+
+                    var snapshot = XlsxParser.Parse(bytes);
+                    return new ExcelRemoteCheckResult(bytes, src.Name, latestSha, snapshot, IsIdenticalToLocal: false);
                 }
+            ))
+            .ToList();
 
-                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct);
-                if (!XlsxParser.IsValidXlsx(bytes))
-                {
-                    errors.Add($"{name}: 返回内容不是有效的 xlsx 文件");
-                    continue;
-                }
-
-                var snapshot = XlsxParser.Parse(bytes);
-                return new ExcelRemoteCheckResult(bytes, name, latestSha, snapshot);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-            {
-                errors.Add($"{name}: {ex.Message}");
-            }
-        }
-
-        throw new InvalidOperationException("所有下载线路均未能连上仓库：\n" + string.Join("\n", errors));
+        return await RaceStaggeredAsync(
+            candidates,
+            staggerDelay: TimeSpan.FromMilliseconds(280),
+            failurePrefix: "所有下载线路均未能连上仓库：",
+            ct: ct);
     }
 
     private static async Task<string?> TryResolveLatestBranchShaAsync(CancellationToken ct)
     {
-        // 路线 A：Git info/refs（通过镜像和直连均可实时拿到 HEAD SHA，无 API 频率限制且仅 ~200 字节）
         string infoRefsPath = $"https://github.com/{AppConfig.RepoOwner}/{AppConfig.RepoName}/info/refs?service=git-upload-pack";
-        string[] refUrls =
-        {
-            "https://gh-proxy.com/" + infoRefsPath,
-            infoRefsPath,
-        };
+        string apiCommits = $"https://api.github.com/repos/{AppConfig.RepoOwner}/{AppConfig.RepoName}/commits/{AppConfig.RepoBranch}";
 
-        foreach (string u in refUrls)
+        async Task<string> FetchInfoRefsAsync(string url, CancellationToken token)
         {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(TimeSpan.FromSeconds(5));
-                string text = await Http.GetStringAsync(u, cts.Token);
-                var m = Regex.Match(text, @"([0-9a-f]{40})\s+refs/heads/" + Regex.Escape(AppConfig.RepoBranch));
-                if (m.Success)
-                {
-                    return m.Groups[1].Value;
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch { }
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            string text = await Http.GetStringAsync(url, cts.Token);
+            var m = Regex.Match(text, @"([0-9a-f]{40})\s+refs/heads/" + Regex.Escape(AppConfig.RepoBranch));
+            if (m.Success) return m.Groups[1].Value;
+            throw new InvalidDataException("未匹配到分支 HEAD SHA");
         }
 
-        // 路线 B：GitHub Commits API
+        async Task<string> FetchApiCommitShaAsync(CancellationToken token)
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            string json = await Http.GetStringAsync(apiCommits, cts.Token);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("sha", out var shaProp)
+                && shaProp.GetString() is { Length: 40 } sha)
+            {
+                return sha;
+            }
+            throw new InvalidDataException("API 未返回有效 SHA");
+        }
+
+        var candidates = new List<(string Label, Func<CancellationToken, Task<string>> Factory)>
+        {
+            ("gh-proxy info/refs", token => FetchInfoRefsAsync("https://gh-proxy.com/" + infoRefsPath, token)),
+            ("github info/refs", token => FetchInfoRefsAsync(infoRefsPath, token)),
+            ("github commits api", FetchApiCommitShaAsync),
+        };
+
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(5));
-            string api = $"https://api.github.com/repos/{AppConfig.RepoOwner}/{AppConfig.RepoName}/commits/{AppConfig.RepoBranch}";
-            string json = await Http.GetStringAsync(api, cts.Token);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("sha", out var shaProp))
-            {
-                return shaProp.GetString();
-            }
+            // 主线路发出后若 250ms 未返回，自动并发拉起备选线路，谁最快返回就用谁并立即取消慢线路
+            return await RaceStaggeredAsync(
+                candidates,
+                staggerDelay: TimeSpan.FromMilliseconds(250),
+                failurePrefix: "SHA 解析失败",
+                ct: ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
-        catch { }
+        catch
+        {
+            return null;
+        }
+    }
 
-        return null;
+    private static async Task<T> RaceStaggeredAsync<T>(
+        IReadOnlyList<(string Label, Func<CancellationToken, Task<T>> Factory)> candidates,
+        TimeSpan staggerDelay,
+        string failurePrefix,
+        CancellationToken ct)
+    {
+        using var winnerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var running = new Dictionary<Task<T>, string>();
+        var errors = new List<string>();
+        int nextIdx = 0;
+
+        void LaunchNext()
+        {
+            var (label, factory) = candidates[nextIdx++];
+            Task<T> task = factory(winnerCts.Token);
+            _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            running[task] = label;
+        }
+
+        while (nextIdx < candidates.Count || running.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (running.Count == 0 && nextIdx < candidates.Count)
+            {
+                LaunchNext();
+            }
+
+            Task finished;
+            if (nextIdx < candidates.Count)
+            {
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(winnerCts.Token);
+                Task delayTask = Task.Delay(staggerDelay, delayCts.Token);
+                var waitSet = new List<Task>(running.Count + 1);
+                waitSet.AddRange(running.Keys);
+                waitSet.Add(delayTask);
+
+                finished = await Task.WhenAny(waitSet);
+                if (finished == delayTask)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    LaunchNext();
+                    continue;
+                }
+                delayCts.Cancel();
+            }
+            else
+            {
+                finished = await Task.WhenAny(running.Keys);
+            }
+
+            var doneTask = (Task<T>)finished;
+            string srcLabel = running[doneTask];
+            running.Remove(doneTask);
+
+            if (doneTask.Status == TaskStatus.RanToCompletion)
+            {
+                T result = await doneTask;
+                winnerCts.Cancel();
+                return result;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            string msg = doneTask.Exception?.GetBaseException().Message ?? "请求取消或超时";
+            errors.Add($"{srcLabel}: {msg}");
+        }
+
+        throw new InvalidOperationException(failurePrefix + "\n" + string.Join("\n", errors));
     }
 
     // --------------------------------------------------------
