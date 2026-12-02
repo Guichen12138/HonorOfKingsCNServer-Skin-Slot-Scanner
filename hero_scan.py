@@ -932,6 +932,7 @@ def main():
     # 记录变更明细，汇总输出并用于同步已更新的本地海报
     added_items = []
     updated_items = []
+    counted_new_heroes = set()
 
     for hero_id in sorted(all_results):
 
@@ -945,6 +946,7 @@ def main():
             ws.cell(row=row, column=2, value="")
             hero_rows[hero_id] = row
             new_heroes += 1
+            counted_new_heroes.add(hero_id)
 
         for result in results:
 
@@ -984,6 +986,9 @@ def main():
                     is_new = old_time is None or str(old_time).strip() == ""
                     if is_new:
                         new_records += 1
+                        if skin_id == SKIN_START and hero_id not in counted_new_heroes:
+                            new_heroes += 1
+                            counted_new_heroes.add(hero_id)
                         added_items.append((hero_id, row, skin_id, last_modified))
                     else:
                         updated_records += 1
