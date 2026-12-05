@@ -1,5 +1,11 @@
+using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace SkinViewer;
 
@@ -29,14 +35,13 @@ internal sealed class ViewerForm : Form
     private ViewerUpdateInfo? _pendingAppUpdate;
     private bool _busy;
 
-    private int S(int px) => LogicalToDeviceUnits(px);
+    private int S(int px) => Compat.ScalePx(px, IsHandleCreated ? Handle : IntPtr.Zero);
 
     public ViewerForm(bool justUpgraded = false)
     {
-        _installDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        _installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         _excelPath = Path.Combine(_installDir, AppConfig.ExcelFileName);
 
-        // 启动时顺手刷新已存在卸载注册表中的当前版本号（仅当该项已注册且指向本目录时更新，绝不在免安装目录乱写注册表）
         try
         {
             using var existingKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AppConfig.UninstallRegSubKey);
@@ -70,12 +75,12 @@ internal sealed class ViewerForm : Form
             RowCount = 6,
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 0: Header
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 1: App self-update banner
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 2: Stats card
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 3: Action buttons
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); // 4: Log area
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 5: Footer
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // 0) 顶部渐变标题栏
         var header = new Panel
@@ -154,7 +159,7 @@ internal sealed class ViewerForm : Form
         header.Controls.Add(headerLayout);
         root.Controls.Add(header, 0, 0);
 
-        // 1) 查看器程序自更新提示横幅（默认隐藏，发现新版查看器时自动浮现）
+        // 1) 查看器程序自更新提示横幅
         _appUpdateBanner = new Panel
         {
             Dock = DockStyle.Top,
@@ -529,7 +534,7 @@ internal sealed class ViewerForm : Form
         {
             CancellationToken ct = _lifetimeCts.Token;
             var localSnap = RefreshLocalSummary();
-            byte[]? localBytes = File.Exists(_excelPath) ? await File.ReadAllBytesAsync(_excelPath, ct) : null;
+            byte[]? localBytes = File.Exists(_excelPath) ? await Task.Run(() => File.ReadAllBytes(_excelPath), ct) : null;
 
             var excelTask = UpdateService.FetchLatestExcelAsync(localBytes, localSnap, ct);
             var appTask = UpdateService.CheckViewerUpdateAsync(ct);
@@ -537,7 +542,6 @@ internal sealed class ViewerForm : Form
             await Task.WhenAll(excelTask, appTask);
             if (IsDisposed) return;
 
-            // 1) 处理查看器程序自更新检查结果
             _pendingAppUpdate = await appTask;
             if (_pendingAppUpdate is not null)
             {
@@ -557,7 +561,6 @@ internal sealed class ViewerForm : Form
                 _appUpdateBanner.Visible = false;
             }
 
-            // 2) 处理 Excel 表格对比结果
             var remote = await excelTask;
             AppendLog($"[{DateTime.Now:HH:mm:ss}] 已通过「{remote.SourceName}」获取线上表格（共 {remote.RemoteSheet.HeroCount} 位英雄 · {remote.RemoteSheet.SkinCount} 款皮肤）");
 
@@ -673,7 +676,7 @@ internal sealed class ViewerForm : Form
         try
         {
             File.WriteAllBytes(tmpPath, _pendingExcelBytes);
-            File.Move(tmpPath, _excelPath, overwrite: true);
+            Compat.MoveOverwrite(tmpPath, _excelPath);
 
             _pendingExcelBytes = null;
             _btnApplyExcel.Enabled = false;
@@ -757,7 +760,7 @@ internal sealed class ViewerForm : Form
         {
             var prog = new Progress<int>(pct =>
             {
-                if (!IsDisposed) _progress.Value = Math.Clamp(pct, 0, 100);
+                if (!IsDisposed) _progress.Value = Compat.Clamp(pct, 0, 100);
             });
             await UpdateService.ApplyViewerSelfUpdateAsync(_pendingAppUpdate, _installDir, prog, _lifetimeCts.Token);
             Application.Exit();

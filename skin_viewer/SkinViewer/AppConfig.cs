@@ -1,6 +1,10 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace SkinViewer;
@@ -24,7 +28,7 @@ internal static class AppConfig
         get
         {
             var v = Assembly.GetExecutingAssembly().GetName().Version;
-            return v is null ? "1.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+            return v is null ? "1.1.0" : $"{v.Major}.{v.Minor}.{v.Build}";
         }
     }
 
@@ -80,7 +84,7 @@ internal static class AppConfig
         key.SetValue("URLInfoAbout", RepoWebUrl);
         key.SetValue("NoModify", 1, RegistryValueKind.DWord);
         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-        key.SetValue("EstimatedSize", (int)Math.Max(1024, totalBytes / 1024), RegistryValueKind.DWord);
+        key.SetValue("EstimatedSize", (int)Math.Max(64, totalBytes / 1024), RegistryValueKind.DWord);
     }
 
     public static bool CreateShortcut(string shortcutPath, string targetPath, string workingDir, string description)
@@ -92,7 +96,7 @@ internal static class AppConfig
             string? dir = Path.GetDirectoryName(shortcutPath);
             if (!string.IsNullOrEmpty(dir))
             {
-                Directory.CreateDirectory(dir);
+                Directory.CreateDirectory(dir!);
             }
 
             Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
@@ -139,6 +143,7 @@ internal static class AppConfig
     {
         if (!File.Exists(targetExePath)) return;
         string fullTarget = Path.GetFullPath(targetExePath);
+        int myPid = Compat.ProcessId;
 
         try
         {
@@ -146,7 +151,7 @@ internal static class AppConfig
             {
                 try
                 {
-                    if (proc.Id == Environment.ProcessId) continue;
+                    if (proc.Id == myPid) continue;
                     string? modPath = proc.MainModule?.FileName;
                     if (modPath is not null && string.Equals(modPath, fullTarget, StringComparison.OrdinalIgnoreCase))
                     {
@@ -169,7 +174,7 @@ internal static class AppConfig
             UninstallFileName,
         };
 
-        string currentName = Path.GetFileName(Environment.ProcessPath ?? "");
+        string currentName = Path.GetFileName(Compat.ProcessPath);
         if (!string.IsNullOrEmpty(currentName))
         {
             baseNames.Add(currentName);

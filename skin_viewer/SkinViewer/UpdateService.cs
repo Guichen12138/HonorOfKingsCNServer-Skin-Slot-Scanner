@@ -1,9 +1,17 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text.Json;
+using System.Net.Http;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 
 namespace SkinViewer;
 
@@ -27,12 +35,11 @@ internal static class UpdateService
 
     private static HttpClient CreateHttpClient()
     {
-        var handler = new SocketsHttpHandler
+        var handler = new HttpClientHandler
         {
             UseProxy = true,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = TimeSpan.FromSeconds(6),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(3),
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            AllowAutoRedirect = true,
         };
         var client = new HttpClient(handler)
         {
@@ -42,10 +49,40 @@ internal static class UpdateService
         return client;
     }
 
-    public static string Sha256Hex(byte[] data)
+    public static string Sha256Hex(byte[] data) => Compat.Sha256Hex(data);
+
+    private static async Task<byte[]> GetBytesWithCancelAsync(string url, bool noCache, CancellationToken ct)
     {
-        byte[] hash = SHA256.HashData(data);
-        return Convert.ToHexString(hash);
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (noCache)
+        {
+            req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+        }
+
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
+        }
+
+        using var reg = ct.Register(() => { try { resp.Dispose(); } catch { } });
+        using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[32768];
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            int n = await stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+        }
+        return ms.ToArray();
+    }
+
+    private static async Task<string> GetStringWithCancelAsync(string url, CancellationToken ct)
+    {
+        byte[] bytes = await GetBytesWithCancelAsync(url, noCache: false, ct).ConfigureAwait(false);
+        return Encoding.UTF8.GetString(bytes);
     }
 
     // --------------------------------------------------------
@@ -59,14 +96,13 @@ internal static class UpdateService
     {
         string? localHash = localBytes is not null ? Sha256Hex(localBytes) : null;
         string? latestSha = await TryResolveLatestBranchShaAsync(ct);
-        string refOrSha = !string.IsNullOrEmpty(latestSha) ? latestSha : AppConfig.RepoBranch;
+        string refOrSha = !string.IsNullOrEmpty(latestSha) ? latestSha! : AppConfig.RepoBranch;
         long buster = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
         var sources = new List<(string Name, string Url)>();
 
         if (!string.IsNullOrEmpty(latestSha))
         {
-            // 精确到 commit SHA 的 jsDelivr 地址：永不命中旧分支缓存，且国内直连快
             sources.Add((
                 "jsDelivr CDN",
                 $"https://cdn.jsdelivr.net/gh/{AppConfig.RepoOwner}/{AppConfig.RepoName}@{latestSha}/{AppConfig.ExcelFileName}"));
@@ -84,40 +120,32 @@ internal static class UpdateService
             "jsDelivr 分支源",
             $"https://cdn.jsdelivr.net/gh/{AppConfig.RepoOwner}/{AppConfig.RepoName}@{AppConfig.RepoBranch}/{AppConfig.ExcelFileName}"));
 
-        var candidates = sources
-            .Select<(string Name, string Url), (string Label, Func<CancellationToken, Task<ExcelRemoteCheckResult>> Factory)>(src =>
-            (
-                src.Name,
+        var candidates = new List<(string Label, Func<CancellationToken, Task<ExcelRemoteCheckResult>> Factory)>();
+        foreach (var src in sources)
+        {
+            string sName = src.Name;
+            string sUrl = src.Url;
+            candidates.Add((
+                sName,
                 async token =>
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Get, src.Url);
-                    req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
-
-                    using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
-                    if (!resp.IsSuccessStatusCode)
-                    {
-                        throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
-                    }
-
-                    byte[] bytes = await resp.Content.ReadAsByteArrayAsync(token);
+                    byte[] bytes = await GetBytesWithCancelAsync(sUrl, noCache: true, token);
                     if (!XlsxParser.IsValidXlsx(bytes))
                     {
                         throw new InvalidDataException("返回内容不是有效的 xlsx 文件");
                     }
 
-                    // SHA256 短路：若与本地文件完全一致，直接复用已解析的本地快照，省掉重复 XML 解析与全表 Diff
                     if (localHash is not null
                         && localSnapshot is not null
                         && string.Equals(localHash, Sha256Hex(bytes), StringComparison.Ordinal))
                     {
-                        return new ExcelRemoteCheckResult(bytes, src.Name, latestSha, localSnapshot, IsIdenticalToLocal: true);
+                        return new ExcelRemoteCheckResult(bytes, sName, latestSha, localSnapshot, IsIdenticalToLocal: true);
                     }
 
                     var snapshot = XlsxParser.Parse(bytes);
-                    return new ExcelRemoteCheckResult(bytes, src.Name, latestSha, snapshot, IsIdenticalToLocal: false);
-                }
-            ))
-            .ToList();
+                    return new ExcelRemoteCheckResult(bytes, sName, latestSha, snapshot, IsIdenticalToLocal: false);
+                }));
+        }
 
         return await RaceStaggeredAsync(
             candidates,
@@ -135,7 +163,7 @@ internal static class UpdateService
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
             cts.CancelAfter(TimeSpan.FromSeconds(5));
-            string text = await Http.GetStringAsync(url, cts.Token);
+            string text = await GetStringWithCancelAsync(url, cts.Token);
             var m = Regex.Match(text, @"([0-9a-f]{40})\s+refs/heads/" + Regex.Escape(AppConfig.RepoBranch));
             if (m.Success) return m.Groups[1].Value;
             throw new InvalidDataException("未匹配到分支 HEAD SHA");
@@ -145,10 +173,12 @@ internal static class UpdateService
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
             cts.CancelAfter(TimeSpan.FromSeconds(5));
-            string json = await Http.GetStringAsync(apiCommits, cts.Token);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("sha", out var shaProp)
-                && shaProp.GetString() is { Length: 40 } sha)
+            string json = await GetStringWithCancelAsync(apiCommits, cts.Token);
+            var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            if (ser.DeserializeObject(json) is IDictionary<string, object> root
+                && root.TryGetValue("sha", out object? shaObj)
+                && shaObj is string sha
+                && sha.Length == 40)
             {
                 return sha;
             }
@@ -164,7 +194,6 @@ internal static class UpdateService
 
         try
         {
-            // 主线路发出后若 250ms 未返回，自动并发拉起备选线路，谁最快返回就用谁并立即取消慢线路
             return await RaceStaggeredAsync(
                 candidates,
                 staggerDelay: TimeSpan.FromMilliseconds(250),
@@ -194,10 +223,10 @@ internal static class UpdateService
 
         void LaunchNext()
         {
-            var (label, factory) = candidates[nextIdx++];
-            Task<T> task = factory(winnerCts.Token);
+            var item = candidates[nextIdx++];
+            Task<T> task = item.Factory(winnerCts.Token);
             _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            running[task] = label;
+            running[task] = item.Label;
         }
 
         while (nextIdx < candidates.Count || running.Count > 0)
@@ -267,17 +296,15 @@ internal static class UpdateService
     {
         if (!Version.TryParse(AppConfig.CurrentVersion, out var currentVer))
         {
-            currentVer = new Version(1, 0, 0);
+            currentVer = new Version(1, 1, 0);
         }
 
-        // 优先走官方 Releases API
         var fromApi = await TryCheckViewerViaApiAsync(currentVer, ct);
         if (fromApi is not null)
         {
             return fromApi;
         }
 
-        // 兜底：若公共网络环境命中 GitHub API 60 次/小时匿名限流，通过镜像读取 releases.atom + expanded_assets
         return await TryCheckViewerViaAtomAsync(currentVer, ct);
     }
 
@@ -288,34 +315,35 @@ internal static class UpdateService
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(6));
-            string json = await Http.GetStringAsync(apiUrl, cts.Token);
+            string json = await GetStringWithCancelAsync(apiUrl, cts.Token);
             if (string.IsNullOrWhiteSpace(json)) return null;
 
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            if (ser.DeserializeObject(json) is not IEnumerable relList) return null;
 
             Version? bestVer = null;
             ViewerUpdateInfo? bestInfo = null;
 
-            foreach (var rel in doc.RootElement.EnumerateArray())
+            foreach (object? relObj in relList)
             {
-                if (rel.TryGetProperty("draft", out var d) && d.GetBoolean()) continue;
+                if (relObj is not IDictionary<string, object> rel) continue;
+                if (rel.TryGetValue("draft", out object? dObj) && dObj is bool isDraft && isDraft) continue;
 
-                string notes = rel.TryGetProperty("body", out var b) ? (b.GetString() ?? "") : "";
-                if (!rel.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+                string notes = rel.TryGetValue("body", out object? bObj) && bObj is string bs ? bs : "";
+                if (!rel.TryGetValue("assets", out object? assetsObj) || assetsObj is not IEnumerable assets)
                     continue;
 
-                foreach (var asset in assets.EnumerateArray())
+                foreach (object? assetObj in assets)
                 {
-                    string name = asset.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
-                    string dlUrl = asset.TryGetProperty("browser_download_url", out var u) ? (u.GetString() ?? "") : "";
+                    if (assetObj is not IDictionary<string, object> asset) continue;
+                    string name = asset.TryGetValue("name", out object? nObj) && nObj is string ns ? ns : "";
+                    string dlUrl = asset.TryGetValue("browser_download_url", out object? uObj) && uObj is string us ? us : "";
                     if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(dlUrl)) continue;
 
-                    // GitHub 为每个附件提供 "sha256:<hex>" 摘要，用于下载后校验完整性
                     string? sha = null;
-                    if (asset.TryGetProperty("digest", out var dg) && dg.ValueKind == JsonValueKind.String)
+                    if (asset.TryGetValue("digest", out object? dgObj) && dgObj is string dgStr)
                     {
-                        sha = ParseSha256Digest(dg.GetString());
+                        sha = ParseSha256Digest(dgStr);
                     }
 
                     TryMatchNewerViewerAsset(name, dlUrl, notes, sha, currentVer, ref bestVer, ref bestInfo);
@@ -349,9 +377,13 @@ internal static class UpdateService
             {
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(TimeSpan.FromSeconds(6));
-                string atom = await Http.GetStringAsync(repoBase + "/releases.atom", cts.Token);
+                string atom = await GetStringWithCancelAsync(repoBase + "/releases.atom", cts.Token);
                 var tagMatches = Regex.Matches(atom, @"/releases/tag/([^""<\s]+)");
-                var tags = tagMatches.Select(m => Uri.UnescapeDataString(m.Groups[1].Value)).Distinct().Take(3).ToList();
+                var tags = tagMatches.Cast<Match>()
+                    .Select(m => Uri.UnescapeDataString(m.Groups[1].Value))
+                    .Distinct()
+                    .Take(5)
+                    .ToList();
                 if (tags.Count == 0) continue;
 
                 Version? bestVer = null;
@@ -361,13 +393,12 @@ internal static class UpdateService
                 {
                     using var ctsAssets = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     ctsAssets.CancelAfter(TimeSpan.FromSeconds(5));
-                    string html = await Http.GetStringAsync(repoBase + "/releases/expanded_assets/" + Uri.EscapeDataString(tag), ctsAssets.Token);
+                    string html = await GetStringWithCancelAsync(repoBase + "/releases/expanded_assets/" + Uri.EscapeDataString(tag), ctsAssets.Token);
                     foreach (Match m in ExpandedAssetHrefRegex.Matches(html))
                     {
                         string relPath = m.Groups[1].Value;
                         string assetName = Uri.UnescapeDataString(m.Groups[2].Value);
                         string fullUrl = "https://github.com" + relPath;
-                        // 此兜底线路拿不到官方摘要：Sha256 置空，下载时将只允许走 GitHub 官方地址
                         TryMatchNewerViewerAsset(assetName, fullUrl, "", null, currentVer, ref bestVer, ref bestInfo);
                     }
                 }
@@ -388,8 +419,8 @@ internal static class UpdateService
     {
         if (string.IsNullOrWhiteSpace(digest)) return null;
         const string prefix = "sha256:";
-        if (!digest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
-        string hex = digest[prefix.Length..].Trim();
+        if (!digest!.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        string hex = digest.Substring(prefix.Length).Trim();
         return Regex.IsMatch(hex, "^[0-9a-fA-F]{64}$") ? hex.ToLowerInvariant() : null;
     }
 
@@ -402,9 +433,7 @@ internal static class UpdateService
         ref Version? bestVer,
         ref ViewerUpdateInfo? bestInfo)
     {
-        // 不把首次安装器 Setup.exe 当成原地自更新包
-        if (assetName.Contains("Setup", StringComparison.OrdinalIgnoreCase)
-            || assetName.Contains("安装", StringComparison.OrdinalIgnoreCase))
+        if (assetName.ContainsIgnoreCase("Setup") || assetName.ContainsIgnoreCase("安装"))
         {
             return false;
         }
@@ -434,11 +463,6 @@ internal static class UpdateService
         await ApplyViewerPackageBytesAsync(payload, info.AssetName, installDir, progress, ct);
     }
 
-    /// <summary>
-    /// 下载更新包并校验完整性：
-    /// - 拿到 GitHub 官方 SHA256 摘要时，先走国内镜像加速、再走官方地址，任一线路内容与摘要不一致即丢弃；
-    /// - 拿不到摘要时（如 API 限流走了兜底线路），只允许从 GitHub 官方地址下载，绝不使用第三方镜像。
-    /// </summary>
     public static async Task<byte[]> DownloadVerifiedPackageAsync(
         ViewerUpdateInfo info,
         IProgress<int>? progress = null,
@@ -462,22 +486,24 @@ internal static class UpdateService
                 resp.EnsureSuccessStatusCode();
 
                 long total = resp.Content.Headers.ContentLength ?? -1L;
-                await using var netStream = await resp.Content.ReadAsStreamAsync(ct);
+                using var reg = ct.Register(() => { try { resp.Dispose(); } catch { } });
+                using var netStream = await resp.Content.ReadAsStreamAsync();
                 using var ms = new MemoryStream();
                 byte[] buf = new byte[65536];
                 long readTotal = 0;
                 int read;
-                while ((read = await netStream.ReadAsync(buf, ct)) > 0)
+                while ((read = await netStream.ReadAsync(buf, 0, buf.Length, ct)) > 0)
                 {
                     ms.Write(buf, 0, read);
                     readTotal += read;
                     if (total > 0)
                     {
-                        progress?.Report((int)Math.Clamp(readTotal * 100L / total, 0, 98));
+                        progress?.Report((int)Compat.Clamp(readTotal * 100L / total, 0L, 98L));
                     }
                 }
+
                 byte[] data = ms.ToArray();
-                if (data.Length < 100 * 1024)
+                if (data.Length < 4 * 1024)
                 {
                     lastErr = new InvalidDataException("文件不完整");
                     continue;
@@ -518,7 +544,11 @@ internal static class UpdateService
         CancellationToken ct = default,
         bool restartAfterUpdate = true)
     {
-        string currentExe = Environment.ProcessPath ?? Path.Combine(installDir, AppConfig.ExeFileName);
+        string currentExe = Compat.ProcessPath;
+        if (string.IsNullOrEmpty(currentExe))
+        {
+            currentExe = Path.Combine(installDir, AppConfig.ExeFileName);
+        }
         string newExePath = currentExe + ".new";
         string oldExePath = currentExe + ".old";
 
@@ -532,13 +562,12 @@ internal static class UpdateService
                     && !e.Name.Equals(AppConfig.UninstallFileName, StringComparison.OrdinalIgnoreCase))
                 ?? throw new InvalidDataException("更新压缩包内未找到查看器可执行文件。");
 
-            await using (var es = exeEntry.Open())
-            await using (var fs = new FileStream(newExePath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var es = exeEntry.Open())
+            using (var fs = new FileStream(newExePath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                await es.CopyToAsync(fs, ct);
+                await es.CopyToAsync(fs, 65536, ct);
             }
 
-            // 若更新包内附带了新版 Uninstall.exe，顺带静默更新
             var uninstEntry = zip.Entries.FirstOrDefault(e =>
                 string.Equals(e.Name, AppConfig.UninstallFileName, StringComparison.OrdinalIgnoreCase));
             if (uninstEntry is not null)
@@ -547,12 +576,12 @@ internal static class UpdateService
                 string tmpUninst = dstUninst + ".new";
                 try
                 {
-                    await using (var ues = uninstEntry.Open())
-                    await using (var ufs = new FileStream(tmpUninst, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (var ues = uninstEntry.Open())
+                    using (var ufs = new FileStream(tmpUninst, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
-                        await ues.CopyToAsync(ufs, ct);
+                        await ues.CopyToAsync(ufs, 65536, ct);
                     }
-                    File.Move(tmpUninst, dstUninst, overwrite: true);
+                    Compat.MoveOverwrite(tmpUninst, dstUninst);
                 }
                 catch
                 {
@@ -562,14 +591,14 @@ internal static class UpdateService
         }
         else
         {
-            await File.WriteAllBytesAsync(newExePath, payload, ct);
+            File.WriteAllBytes(newExePath, payload);
         }
 
         // 校验 PE MZ 头
         byte[] head = new byte[2];
-        await using (var checkFs = File.OpenRead(newExePath))
+        using (var checkFs = File.OpenRead(newExePath))
         {
-            if (await checkFs.ReadAsync(head, ct) < 2 || head[0] != (byte)'M' || head[1] != (byte)'Z')
+            if (await checkFs.ReadAsync(head, 0, 2, ct) < 2 || head[0] != (byte)'M' || head[1] != (byte)'Z')
             {
                 try { File.Delete(newExePath); } catch { }
                 throw new InvalidDataException("下载的更新文件不是有效的 Windows 可执行程序。");
@@ -578,7 +607,6 @@ internal static class UpdateService
 
         progress?.Report(100);
 
-        // Windows 允许对正在运行的 exe 改名为 .old，再把 .new 移入原路径并重启
         try
         {
             if (File.Exists(oldExePath)) File.Delete(oldExePath);
@@ -587,21 +615,19 @@ internal static class UpdateService
 
             if (restartAfterUpdate)
             {
-                var psi = new ProcessStartInfo
+                Process.Start(new ProcessStartInfo
                 {
                     FileName = currentExe,
+                    Arguments = "--upgraded",
                     WorkingDirectory = installDir,
                     UseShellExecute = false,
-                };
-                psi.ArgumentList.Add("--upgraded");
-                Process.Start(psi);
+                });
             }
         }
         catch
         {
             if (restartAfterUpdate)
             {
-                // 兜底：若被安全软件短暂占用导致改名受阻，等当前进程退出后替换并重拉起
                 string cmd = $"/c timeout /t 1 /nobreak >nul & move /y \"{newExePath}\" \"{currentExe}\" >nul & start \"\" \"{currentExe}\" --upgraded";
                 Process.Start(new ProcessStartInfo
                 {

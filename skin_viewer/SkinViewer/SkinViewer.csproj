@@ -2,24 +2,31 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net9.0-windows</TargetFramework>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ImplicitUsings>enable</ImplicitUsings>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>12</LangVersion>
     <Nullable>enable</Nullable>
+    <Prefer32Bit>false</Prefer32Bit>
     <AssemblyName>王者荣耀皮肤格子查看器</AssemblyName>
     <!-- 查看器版本号的唯一来源：发版时只改这里，build.ps1 会自动读取；对应 Release 标签为 viewer-v<版本号> -->
-    <Version>1.0.2</Version>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <Version>1.1.0</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>true</SelfContained>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
     <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- 构建脚本会把初始表格与编译好的 Uninstall.exe 放进 Assets/ 作为内嵌资源 -->

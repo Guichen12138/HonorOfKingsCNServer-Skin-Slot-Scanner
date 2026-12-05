@@ -27,7 +27,7 @@
 
 ## 从源码编译与打包
 
-需要安装 **.NET 9 SDK**（`Uninstall.exe` 默认启用 NativeAOT 编译，需同时安装 Visual Studio C++ 生成工具）。在 PowerShell 中进入 `skin_viewer` 目录执行：
+工程目标框架为 Windows 10 / 11 系统原生内置的 **`.NET Framework 4.8`（`net48`）**，零第三方依赖、零附加 DLL。需要安装 **.NET SDK**（如 `.NET 10 SDK`，无需 C++ 生成工具），在 PowerShell 中进入 `skin_viewer` 目录执行：
 
 ```powershell
 # 按 SkinViewer.csproj 中的 <Version> 打包

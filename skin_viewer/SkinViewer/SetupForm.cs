@@ -1,6 +1,12 @@
+using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace SkinViewer;
 
@@ -16,7 +22,7 @@ internal sealed class SetupForm : Form
     private readonly Button _btnBrowse;
     private readonly Button _btnCancel;
 
-    private int S(int px) => LogicalToDeviceUnits(px);
+    private int S(int px) => Compat.ScalePx(px, IsHandleCreated ? Handle : IntPtr.Zero);
 
     public SetupForm()
     {
@@ -40,9 +46,9 @@ internal sealed class SetupForm : Form
             Padding = Padding.Empty,
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 0: 渐变横幅
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); // 1: 主体卡片区
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 2: 底部按钮栏
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // 0) 顶部渐变横幅
         var header = new Panel
@@ -124,12 +130,12 @@ internal sealed class SetupForm : Form
             Margin = Padding.Empty,
         };
         cardLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 0: 路径标题
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 1: 输入框 + 浏览按钮
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 2: 复选框组
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); // 3: 弹性空白
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 4: 状态文字
-        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 5: 进度条
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        cardLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var lblPathTitle = new Label
         {
@@ -294,7 +300,6 @@ internal sealed class SetupForm : Form
         using var dlg = new FolderBrowserDialog
         {
             Description = "选择安装目录",
-            UseDescriptionForTitle = true,
             SelectedPath = _txtPath.Text,
         };
 
@@ -334,7 +339,7 @@ internal sealed class SetupForm : Form
             var progress = new Progress<(int pct, string msg)>(p =>
             {
                 if (IsDisposed) return;
-                _progress.Value = Math.Clamp(p.pct, 0, 100);
+                _progress.Value = Compat.Clamp(p.pct, 0, 100);
                 _lblStatus.Text = p.msg;
             });
 
@@ -394,8 +399,11 @@ internal sealed class SetupForm : Form
         progress?.Report((10, "正在创建安装目录……"));
         Directory.CreateDirectory(targetDir);
 
-        string selfExe = Environment.ProcessPath
-            ?? throw new InvalidOperationException("无法定位当前安装程序路径。");
+        string selfExe = Compat.ProcessPath;
+        if (string.IsNullOrEmpty(selfExe))
+        {
+            throw new InvalidOperationException("无法定位当前安装程序路径。");
+        }
 
         string dstExe = Path.Combine(targetDir, AppConfig.ExeFileName);
         string dstExcel = Path.Combine(targetDir, AppConfig.ExcelFileName);
@@ -440,7 +448,6 @@ internal sealed class SetupForm : Form
                         var embeddedSnap = XlsxParser.Parse(embeddedBytes);
                         string localLatest = localSnap.LatestSkin?.LastModified ?? "";
                         string embLatest = embeddedSnap.LatestSkin?.LastModified ?? "";
-                        // 仅当安装包内置表比本地旧表更新/更全时才覆盖；若用户已在线同步过更新的数据则保留用户本地表
                         if (string.CompareOrdinal(embLatest, localLatest) > 0
                             || (string.Equals(embLatest, localLatest, StringComparison.Ordinal)
                                 && embeddedSnap.SkinCount > localSnap.SkinCount))
@@ -450,7 +457,6 @@ internal sealed class SetupForm : Form
                     }
                     catch
                     {
-                        // 本地旧文件损坏时自动修复为内置初始表
                         shouldWriteExcel = true;
                     }
                 }
@@ -459,7 +465,7 @@ internal sealed class SetupForm : Form
                 {
                     string tmpExcel = dstExcel + ".tmp";
                     File.WriteAllBytes(tmpExcel, embeddedBytes);
-                    File.Move(tmpExcel, dstExcel, overwrite: true);
+                    Compat.MoveOverwrite(tmpExcel, dstExcel);
                 }
             }
         }

@@ -2,17 +2,20 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>hero_scan_cs</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
 
-    <!-- 发布成 NativeAOT 原生单文件 exe（~5MB，16ms 瞬时冷启动，无需 .NET 运行时）。
+    <!-- 基于 .NET 10 LTS 发布成 NativeAOT 原生单文件 exe（~4MB，毫秒级冷启动，无需 .NET 运行时）。
          若编译机未安装 C++ 生成工具，可加 -p:PublishAot=false -p:PublishSingleFile=true -p:SelfContained=true 发布。 -->
     <PublishAot>true</PublishAot>
+    <StripSymbols>true</StripSymbols>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
 

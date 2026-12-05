@@ -1,5 +1,9 @@
+using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 using System.Xml;
 
@@ -115,17 +119,21 @@ internal static class XlsxParser
             if (!headerParsed)
             {
                 headerParsed = true;
-                foreach (var (colIdx, cell) in rowCells)
+                foreach (var kv in rowCells)
                 {
-                    string h = cell.Value.Trim();
+                    int colIdx = kv.Key;
+                    string h = kv.Value.Value.Trim();
+                    int dash = h.IndexOf('-');
+                    if (dash <= 0) continue;
+
                     if (h.EndsWith("-皮肤名", StringComparison.Ordinal))
                     {
-                        if (int.TryParse(h.AsSpan(0, h.IndexOf('-')), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
+                        if (int.TryParse(h.Substring(0, dash), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
                             skinNameCols[sid] = colIdx;
                     }
                     else if (h.EndsWith("-Last-Modified", StringComparison.Ordinal))
                     {
-                        if (int.TryParse(h.AsSpan(0, h.IndexOf('-')), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
+                        if (int.TryParse(h.Substring(0, dash), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
                             lmCols[sid] = colIdx;
                     }
                 }
@@ -134,7 +142,7 @@ internal static class XlsxParser
             }
 
             if (!rowCells.TryGetValue(0, out var hidCell) ||
-                !int.TryParse(hidCell.Value.AsSpan().Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int heroId))
+                !int.TryParse(hidCell.Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int heroId))
             {
                 continue;
             }
@@ -191,9 +199,12 @@ internal static class XlsxParser
     {
         var diff = new SheetDiff();
 
-        foreach (var (hid, rHeroName) in remote.HeroNames.OrderBy(kv => kv.Key))
+        foreach (var kv in remote.HeroNames.OrderBy(kv => kv.Key))
         {
+            int hid = kv.Key;
+            string rHeroName = kv.Value;
             if (local.HeroNames.TryGetValue(hid, out string? lHeroName)
+                && lHeroName is not null
                 && !string.Equals(lHeroName, rHeroName, StringComparison.Ordinal))
             {
                 diff.HeroNamed.Add((hid, lHeroName, rHeroName));
@@ -269,7 +280,6 @@ internal static class XlsxParser
             {
                 if (reader.LocalName == "rPh")
                 {
-                    // 跳过拼音注音节点（Skip 会直接停在下一个兄弟节点上，无需再调 Read）
                     if (!reader.IsEmptyElement)
                     {
                         reader.Skip();
@@ -278,7 +288,6 @@ internal static class XlsxParser
                 }
                 else if (reader.LocalName == "t" && !reader.IsEmptyElement)
                 {
-                    // ReadElementContentAsString 读取完当前 <t> 后已停在下一节点上
                     sb.Append(reader.ReadElementContentAsString());
                     continue;
                 }

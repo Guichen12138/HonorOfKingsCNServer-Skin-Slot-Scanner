@@ -9,7 +9,7 @@
 如果只是想查看最新的全英雄皮肤格子 Excel 表格、不想配置 Python 或 Git 环境，可以直接使用仓库提供的 **Windows 独立桌面查看器（`王者荣耀皮肤格子查看器`）**。
 
 ### 功能简介
-- **开箱即用**：独立单文件图形安装器，无需安装 Python、.NET 运行时或 Git，安装后即自带初始 `hero_skin_scan.xlsx` 表格与主程序。
+- **开箱即用**：基于 Windows 10 / 11 内置 `.NET Framework 4.8` 构建的超轻量单文件图形安装器（安装包仅约 230 KB），无需额外安装 Python、.NET 运行时或 Git，安装后即自带初始 `hero_skin_scan.xlsx` 表格与主程序。
 - **多源实时同步与变更明细**：内置多条国内 CDN / 镜像加速源与防缓存校验，自动拉取仓库最新表格并与本地表格逐格比对，直观列出 **`[新增皮肤]`**、**`[补充命名]`**、**`[名称修正]`**、**`[原画更新]`** 等具体英雄槽位变化。
 - **安全一键更新表格**：点击按钮即可原子替换更新本地 Excel 表格；若表格正被 Excel / WPS 打开会自动拦截提醒，防止损表。
 - **程序在线自更新 & 干净卸载**：支持自动检测 Releases 中的新版查看器更新包并一键在线升级重启（升级包下载后会核对 GitHub 官方 SHA256 校验值，不一致自动拒绝安装）；自带原生 `Uninstall.exe` 卸载程序，支持桌面/开始菜单快捷方式及 Windows「已安装的应用」标准卸载。
@@ -33,7 +33,7 @@
 
 - **Python 依赖**：`pip install -r requirements.txt`（直接运行 `hero_scan.py` / `skin_scan.py` 即可，无需额外编译）
 - **可选 C# 加速引擎（`hero_scan_cs/`）**：同目录存在 `hero_scan_cs.exe` 时，`hero_scan.py` 会自动调用它扫描（全量 999 英雄约 2~3 秒）；不存在或启动失败时自动回退原有的 Python 多线程扫描。
-  - 默认 NativeAOT 编译（需 .NET 9 SDK + Visual Studio C++ 生成工具）：
+  - 默认 NativeAOT 编译（需 .NET 10 SDK + Visual Studio C++ 生成工具）：
     ```bash
     dotnet publish hero_scan_cs/hero_scan_cs.csproj -c Release -r win-x64 -o .
     ```
@@ -41,7 +41,7 @@
     ```bash
     dotnet publish hero_scan_cs/hero_scan_cs.csproj -c Release -r win-x64 -p:PublishAot=false -p:PublishSingleFile=true -p:SelfContained=true -o .
     ```
-- **桌面查看器与安装器源码构建（`skin_viewer/`）**：需安装 .NET 9 SDK 与 Visual Studio C++ 生成工具，一键编译生成安装包与在线自更新包（构建完成后自动清理 `bin` / `obj` 中间目录）：
+- **桌面查看器与安装器源码构建（`skin_viewer/`）**：基于 `.NET Framework 4.8` 构建（需安装 .NET SDK，无需 C++ 生成工具），一键编译生成超轻量安装包与在线自更新包（构建完成后自动清理 `bin` / `obj` 中间目录）：
   ```powershell
   powershell -ExecutionPolicy Bypass -File skin_viewer/build.ps1
   ```

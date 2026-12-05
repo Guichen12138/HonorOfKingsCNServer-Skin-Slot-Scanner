@@ -1,8 +1,13 @@
+using System;
 using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32;
 
-internal static partial class Program
+internal static class Program
 {
     const string UninstallRegSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\HonorOfKingsSkinViewer";
     const string AppTitle = "王者荣耀皮肤格子查看器 - 卸载程序";
@@ -14,17 +19,18 @@ internal static partial class Program
     const uint MB_ICONINFORMATION = 0x00000040;
     const int IDYES = 6;
 
-    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial int MessageBoxW(IntPtr hWnd, string lpText, string lpCaption, uint uType);
+    [DllImport("user32.dll", EntryPoint = "MessageBoxW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int MessageBoxW(IntPtr hWnd, string lpText, string lpCaption, uint uType);
 
-    [LibraryImport("user32.dll", EntryPoint = "SetProcessDpiAwarenessContext")]
+    [DllImport("user32.dll", EntryPoint = "SetProcessDpiAwarenessContext", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetProcessDpiAwarenessContext(IntPtr value);
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
-    [LibraryImport("user32.dll", EntryPoint = "SetProcessDPIAware")]
+    [DllImport("user32.dll", EntryPoint = "SetProcessDPIAware", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetProcessDPIAware();
+    private static extern bool SetProcessDPIAware();
 
+    [STAThread]
     static int Main(string[] args)
     {
         try
@@ -40,8 +46,12 @@ internal static partial class Program
         bool silent = args.Any(a => string.Equals(a, "/S", StringComparison.OrdinalIgnoreCase)
                                  || string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase));
 
-        string installDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string selfPath = Environment.ProcessPath ?? Path.Combine(installDir, "Uninstall.exe");
+        string installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string selfPath = Assembly.GetExecutingAssembly().Location;
+        if (string.IsNullOrEmpty(selfPath))
+        {
+            selfPath = Path.Combine(installDir, "Uninstall.exe");
+        }
 
         if (!silent)
         {
@@ -59,13 +69,14 @@ internal static partial class Program
 
         // 1) 关闭正在运行的查看器进程（按路径匹配）
         string viewerPath = Path.Combine(installDir, ViewerExeName);
+        int myPid = Process.GetCurrentProcess().Id;
         try
         {
             foreach (var proc in Process.GetProcesses())
             {
                 try
                 {
-                    if (proc.Id == Environment.ProcessId) continue;
+                    if (proc.Id == myPid) continue;
                     string? p = proc.MainModule?.FileName;
                     if (p is not null && string.Equals(p, viewerPath, StringComparison.OrdinalIgnoreCase))
                     {
