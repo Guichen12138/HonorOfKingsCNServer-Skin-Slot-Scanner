@@ -8,7 +8,7 @@
     <Prefer32Bit>false</Prefer32Bit>
     <AssemblyName>王者荣耀皮肤格子查看器</AssemblyName>
     <!-- 查看器版本号的唯一来源：发版时只改这里，build.ps1 会自动读取；对应 Release 标签为 viewer-v<版本号> -->
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
     <DebugType>none</DebugType>

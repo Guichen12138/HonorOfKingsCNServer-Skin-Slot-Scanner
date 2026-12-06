@@ -9,6 +9,25 @@ if ([string]::IsNullOrWhiteSpace($ExcelSource)) {
     $ExcelSource = Join-Path (Split-Path -Parent $Root) "hero_skin_scan.xlsx"
 }
 
+# net48 工程用任意 .NET SDK（8 / 9 / 10）均可编译；优先挑选 PATH / DOTNET_ROOT 中版本最新的 SDK
+function Find-NewestDotnet {
+    $candidates = @()
+    if ($env:DOTNET_ROOT) { $candidates += (Join-Path $env:DOTNET_ROOT "dotnet.exe") }
+    $candidates += (Get-Command dotnet -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    $best = $null; $bestVer = [version]"0.0"
+    foreach ($exe in ($candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+        foreach ($line in (& $exe --list-sdks 2>$null)) {
+            if ($line -match '^(\d+\.\d+\.\d+)') {
+                $v = [version]$Matches[1]
+                if ($v -gt $bestVer) { $bestVer = $v; $best = $exe }
+            }
+        }
+    }
+    if (-not $best) { throw "未找到任何 .NET SDK，请先安装 .NET SDK（https://dotnet.microsoft.com/download）" }
+    return $best
+}
+$Dotnet = Find-NewestDotnet
+
 $UninstProj = Join-Path $Root "Uninstaller/Uninstaller.csproj"
 $ViewerProj = Join-Path $Root "SkinViewer/SkinViewer.csproj"
 
@@ -34,14 +53,14 @@ Copy-Item $ExcelSource (Join-Path $AssetsDir "hero_skin_scan.xlsx") -Force
 
 Write-Host "=== [2/4] 编译轻量卸载程序 Uninstall.exe ==="
 $UninstOut = Join-Path $TmpOut "uninst"
-dotnet build $UninstProj -c Release -o $UninstOut
+& $Dotnet build $UninstProj -c Release -o $UninstOut
 if ($LASTEXITCODE -ne 0) { throw "Uninstaller 编译失败" }
 $BuiltUninst = Join-Path $AssetsDir "Uninstall.exe"
 Copy-Item (Join-Path $UninstOut "Uninstall.exe") $BuiltUninst -Force
 
 Write-Host "=== [3/4] 编译独立单文件查看器与安装向导 ==="
 $ViewerOut = Join-Path $TmpOut "viewer"
-dotnet build $ViewerProj -c Release -p:Version=$Version -o $ViewerOut
+& $Dotnet build $ViewerProj -c Release -p:Version=$Version -o $ViewerOut
 if ($LASTEXITCODE -ne 0) { throw "SkinViewer 编译失败" }
 
 # 校验输出目录无额外第三方 DLL 依赖（确保真正的零附加 DLL 单文件）

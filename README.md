@@ -33,13 +33,13 @@
 
 - **Python 依赖**：`pip install -r requirements.txt`（直接运行 `hero_scan.py` / `skin_scan.py` 即可，无需额外编译）
 - **可选 C# 加速引擎（`hero_scan_cs/`）**：同目录存在 `hero_scan_cs.exe` 时，`hero_scan.py` 会自动调用它扫描（全量 999 英雄约 2~3 秒）；不存在或启动失败时自动回退原有的 Python 多线程扫描。
-  - 默认 NativeAOT 编译（需 .NET 10 SDK + Visual Studio C++ 生成工具）：
-    ```bash
-    dotnet publish hero_scan_cs/hero_scan_cs.csproj -c Release -r win-x64 -o .
+  - 一键编译脚本（需 .NET 10 SDK + Visual Studio C++ 生成工具；系统共存多个 .NET 版本时会自动挑选 .NET 10 SDK 并清理 `bin` / `obj`）：
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File hero_scan_cs/build.ps1
     ```
-  - 未安装 C++ 生成工具时，可关闭 AOT 编译为普通单文件：
-    ```bash
-    dotnet publish hero_scan_cs/hero_scan_cs.csproj -c Release -r win-x64 -p:PublishAot=false -p:PublishSingleFile=true -p:SelfContained=true -o .
+  - 未安装 C++ 生成工具时，可加 `-NoAot` 编译为普通单文件：
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File hero_scan_cs/build.ps1 -NoAot
     ```
 - **桌面查看器与安装器源码构建（`skin_viewer/`）**：基于 `.NET Framework 4.8` 构建（需安装 .NET SDK，无需 C++ 生成工具），一键编译生成超轻量安装包与在线自更新包（构建完成后自动清理 `bin` / `obj` 中间目录）：
   ```powershell

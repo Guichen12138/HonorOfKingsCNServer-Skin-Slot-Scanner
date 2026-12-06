@@ -4,6 +4,14 @@
 
 > 版本标签约定：扫描工具使用 `vX.Y.Z`；桌面查看器客户端（`skin_viewer/`）自 `1.0.1` 起使用独立的 `viewer-vX.Y.Z` 标签。
 
+## [viewer-v1.1.1] - 2026-12-06
+
+### 兼容性与工程改进
+- **修复旧版 Windows 10 下的 TLS 握手兼容性隐患**：移除查看器启动时硬编码拼接 `TLS 1.3 (12288)` 枚举值的逻辑，改为保持 `.NET Framework 4.8` 默认的操作系统级安全协议协商（`SystemDefault`），在 Windows 11 上自动协商 TLS 1.3、在不支持客户端 TLS 1.3 的旧版 Windows 10 上自动使用 TLS 1.2，避免 Schannel 算法不匹配报错。
+- **多版本 .NET SDK 自动寻址构建脚本**：新增 `hero_scan_cs/build.ps1` 并增强 `skin_viewer/build.ps1`，在系统同时安装多个 `.NET SDK`（如 `.NET 8 / 9 / 10` 共存）时自动匹配所需版本的 `dotnet`，无需手工调整系统级 `PATH` 顺序。
+
+---
+
 ## [v2.5.0] & [viewer-v1.1.0] - 2026-12-05
 
 ### 架构轻量化与运行时升级
@@ -12,7 +20,7 @@
   - 安装包 `SkinViewer_Setup_v1.1.0.exe` 体积由 **~49 MB 降至 ~231 KB**（缩减 **99.5%**），在线更新包 `SkinViewer_v1.1.0.zip` 由 **~44 MB 降至 ~103 KB**（缩减 **99.8%**），下载与在线自更新近乎瞬时完成；
   - 完整保留 `PerMonitorV2` 原生高分屏缩放适配、Happy Eyeballs 多源阶梯并发竞速、SHA256 短路秒判与自更新摘要校验、单向流式 `XmlReader` 解析，并支持从 `v1.0.x` 直接在线无感升级至 `v1.1.0`。
 - **C# 扫描引擎升级至 `.NET 10 LTS`（`v2.5.0`）**：
-  - 将 `hero_scan_cs` 目标框架由已结束支持的 `.NET 9` 升级至长期支持版 **`.NET 10 LTS`**（NativeAOT 原生单文件编译并剥离调试符号），跟进新版 `SocketsHttpHandler` 与 AOT 代码生成优化。
+  - 将 `hero_scan_cs` 目标框架由已结束支持周期（EOL）的 `.NET 9` 升级至长期支持版 **`.NET 10 LTS`**（官方支持至 2028 年 11 月），默认 NativeAOT 编译产物由 ~5.1 MB 缩减至 ~4.1 MB。
 
 ---
 

@@ -13,15 +13,8 @@ internal static class Program
     {
         Compat.EnsurePerMonitorDpi();
 
-        // 启用 TLS 1.2 / TLS 1.3 并放宽单域名默认并发连接上限（.NET Framework 默认仅 2 条）
-        try
-        {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
-        }
-        catch
-        {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-        }
+        // TLS 协议版本交给操作系统决定（net48 默认 SystemDefault：Win11 自动启用 TLS 1.3，旧版 Win10 用 TLS 1.2），
+        // 不再强制指定，避免在不支持 TLS 1.3 客户端的系统上握手失败；仅放宽单域名默认并发连接上限（.NET Framework 默认仅 2 条）
         ServicePointManager.DefaultConnectionLimit = 32;
 
         string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
