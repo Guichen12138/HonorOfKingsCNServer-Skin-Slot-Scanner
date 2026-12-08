@@ -34,6 +34,18 @@ HERO_LIST_URL = "https://pvp.qq.com/web201605/js/herolist.json"
 SKIN_START = 0
 SKIN_END = 19
 
+# 非原皮（01+ 槽）可选的 8 档皮肤品质（00 原皮槽不设品质列）
+SKIN_QUALITIES = (
+    "珍品无双",
+    "荣耀典藏",
+    "无双",
+    "珍品传说",
+    "传说",
+    "史诗",
+    "勇者",
+    "伴生",
+)
+
 # 国内腾讯接口直连 opener：绕过系统 HTTP 代理，避免本地代理转发开销与全局代理误走海外
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -83,6 +95,47 @@ def pause(prompt="按回车退出..."):
 # 表头解析（同时支持只读行元组与常规 Worksheet）
 # ============================================================
 
+def parse_header_row_full(header_row):
+
+    """
+    从第一行表头序列中解析 (skin_name_idx, skin_quality_idx, last_modified_idx)。
+
+    三个都是 {皮肤格子: 0-based 列索引}，
+    表头格式："{skin_id:02d}-皮肤名" / "{skin_id:02d}-皮肤品质" / "{skin_id:02d}-Last-Modified"
+    （00 原皮槽无皮肤品质列）。
+    """
+
+    skin_name_idx = {}
+    skin_quality_idx = {}
+    last_modified_idx = {}
+
+    for idx, val in enumerate(header_row):
+        if not val:
+            continue
+
+        header = str(val).strip()
+
+        if header.endswith("-皮肤名"):
+            try:
+                skin_name_idx[int(header.split("-")[0])] = idx
+            except ValueError:
+                pass
+        elif header.endswith("-皮肤品质"):
+            try:
+                sid = int(header.split("-")[0])
+                if sid > SKIN_START:
+                    skin_quality_idx[sid] = idx
+            except ValueError:
+                pass
+        elif header.endswith("-Last-Modified"):
+            try:
+                last_modified_idx[int(header.split("-")[0])] = idx
+            except ValueError:
+                pass
+
+    return skin_name_idx, skin_quality_idx, last_modified_idx
+
+
 def parse_header_row(header_row):
 
     """
@@ -92,27 +145,29 @@ def parse_header_row(header_row):
     表头格式："{skin_id:02d}-皮肤名" / "{skin_id:02d}-Last-Modified"
     """
 
-    skin_name_idx = {}
-    last_modified_idx = {}
+    sn_idx, _, lm_idx = parse_header_row_full(header_row)
+    return sn_idx, lm_idx
 
-    for idx, val in enumerate(header_row):
-        if not val:
-            continue
 
-        header = str(val)
+def parse_header_columns_full(ws):
 
-        if header.endswith("-皮肤名"):
-            try:
-                skin_name_idx[int(header.split("-")[0])] = idx
-            except ValueError:
-                pass
-        elif header.endswith("-Last-Modified"):
-            try:
-                last_modified_idx[int(header.split("-")[0])] = idx
-            except ValueError:
-                pass
+    """
+    扫描 Worksheet 第一行表头，返回 (skin_name_columns, skin_quality_columns, last_modified_columns)。
 
-    return skin_name_idx, last_modified_idx
+    三个都是 {皮肤格子: 1-based 列号}。
+    """
+
+    values = [
+        ws.cell(row=1, column=col).value
+        for col in range(1, ws.max_column + 1)
+    ]
+    sn_idx, sq_idx, lm_idx = parse_header_row_full(values)
+
+    return (
+        {sid: idx + 1 for sid, idx in sn_idx.items()},
+        {sid: idx + 1 for sid, idx in sq_idx.items()},
+        {sid: idx + 1 for sid, idx in lm_idx.items()},
+    )
 
 
 def parse_header_columns(ws):
@@ -123,16 +178,134 @@ def parse_header_columns(ws):
     两个都是 {皮肤格子: 1-based 列号}。
     """
 
-    values = [
-        ws.cell(row=1, column=col).value
-        for col in range(1, ws.max_column + 1)
-    ]
-    sn_idx, lm_idx = parse_header_row(values)
+    sn_cols, _, lm_cols = parse_header_columns_full(ws)
+    return sn_cols, lm_cols
 
-    return (
-        {sid: idx + 1 for sid, idx in sn_idx.items()},
-        {sid: idx + 1 for sid, idx in lm_idx.items()},
+
+def ensure_slot_columns_ordered(wb, ws, min_max_skin=SKIN_END):
+
+    """
+    确保工作表列顺序严格满足：
+      英雄编号 | 英雄名字 | 00-皮肤名 | 00-Last-Modified |
+      01-皮肤名 | 01-皮肤品质 | 01-Last-Modified | ...
+
+    - 00 原皮槽不设皮肤品质列；
+    - 若旧表尚无「XX-皮肤品质」列，会自动无损插入到「XX-皮肤名」右侧并完整保留原有数值、配色与文本格式；
+    - 若已是新表结构且仅需在末尾扩充新槽位（如 20+ 槽），直接在末尾追加三元组列。
+
+    返回：(ws, schema_changed, skin_name_cols, skin_quality_cols, last_modified_cols)
+    """
+
+    from copy import copy
+
+    ws.cell(row=1, column=1, value="英雄编号")
+    ws.cell(row=1, column=2, value="英雄名字")
+
+    sn_cols, sq_cols, lm_cols = parse_header_columns_full(ws)
+    target_max = max(
+        min_max_skin,
+        max(sn_cols, default=SKIN_START),
+        max(sq_cols, default=SKIN_START),
+        max(lm_cols, default=SKIN_START),
     )
+
+    desired = [
+        ("fixed", 1, "英雄编号"),
+        ("fixed", 2, "英雄名字"),
+    ]
+    for sid in range(SKIN_START, target_max + 1):
+        desired.append(("name", sid, f"{sid:02d}-皮肤名"))
+        if sid > SKIN_START:
+            desired.append(("qual", sid, f"{sid:02d}-皮肤品质"))
+        desired.append(("lm", sid, f"{sid:02d}-Last-Modified"))
+
+    cur_max_col = ws.max_column
+    cur_headers = [
+        str(ws.cell(row=1, column=c).value or "").strip()
+        for c in range(1, cur_max_col + 1)
+    ]
+    desired_headers = [h for _, _, h in desired]
+
+    # 1) 完全匹配：零拷贝直接返回
+    if cur_headers == desired_headers:
+        return ws, False, sn_cols, sq_cols, lm_cols
+
+    # 2) 前缀完全匹配（已迁移过的新表向后动态扩充 20+ 槽）：仅在末尾追加新列
+    if (
+        len(cur_headers) < len(desired_headers)
+        and cur_headers == desired_headers[: len(cur_headers)]
+    ):
+        for col_idx in range(len(cur_headers) + 1, len(desired_headers) + 1):
+            kind, sid, hdr = desired[col_idx - 1]
+            ws.cell(row=1, column=col_idx, value=hdr)
+            if kind == "name":
+                sn_cols[sid] = col_idx
+            elif kind == "qual":
+                sq_cols[sid] = col_idx
+            elif kind == "lm":
+                lm_cols[sid] = col_idx
+        return ws, True, sn_cols, sq_cols, lm_cols
+
+    # 3) 旧表无损迁移重排：把 01+ 的「XX-皮肤品质」列精准插到「XX-皮肤名」与「XX-Last-Modified」之间
+    old_title = ws.title
+    new_ws = wb.create_sheet(title="_migrating_skins")
+
+    # 找旧列映射：(kind, key) -> 旧 1-based 列号，以及未知附加列（若有则保留在末尾）
+    known_old_cols = {1, 2} | set(sn_cols.values()) | set(sq_cols.values()) | set(lm_cols.values())
+    extra_old_cols = [
+        c for c in range(1, cur_max_col + 1)
+        if c not in known_old_cols and cur_headers[c - 1] != ""
+    ]
+
+    col_plan = []
+    new_sn_cols = {}
+    new_sq_cols = {}
+    new_lm_cols = {}
+
+    for new_c, (kind, key, hdr) in enumerate(desired, start=1):
+        if kind == "fixed":
+            old_c = key
+        elif kind == "name":
+            old_c = sn_cols.get(key)
+            new_sn_cols[key] = new_c
+        elif kind == "qual":
+            old_c = sq_cols.get(key)
+            new_sq_cols[key] = new_c
+        else:
+            old_c = lm_cols.get(key)
+            new_lm_cols[key] = new_c
+        col_plan.append((new_c, old_c, hdr))
+
+    base_len = len(col_plan)
+    for offset, old_c in enumerate(extra_old_cols, start=1):
+        col_plan.append((base_len + offset, old_c, cur_headers[old_c - 1]))
+
+    # 逐行搬移数据与单元格样式
+    header_ref_cell = ws.cell(row=1, column=3) if cur_max_col >= 3 else ws.cell(row=1, column=1)
+    max_r = ws.max_row
+
+    for new_c, old_c, hdr in col_plan:
+        dst_h = new_ws.cell(row=1, column=new_c, value=hdr)
+        src_h = ws.cell(row=1, column=old_c) if old_c else header_ref_cell
+        if src_h.has_style:
+            dst_h._style = copy(src_h._style)
+
+    for r in range(2, max_r + 1):
+        for new_c, old_c, _ in col_plan:
+            if not old_c:
+                continue
+            src = ws.cell(row=r, column=old_c)
+            if src.value is None and not src.has_style:
+                continue
+            dst = new_ws.cell(row=r, column=new_c, value=src.value)
+            if src.has_style:
+                dst._style = copy(src._style)
+
+    new_ws.freeze_panes = ws.freeze_panes or "C2"
+    wb.remove(ws)
+    new_ws.title = old_title
+
+    return new_ws, True, new_sn_cols, new_sq_cols, new_lm_cols
 
 
 # ============================================================

@@ -11,7 +11,7 @@ from common import (
     SKIN_START,
     fetch_official_skin_names,
     norm_skin_name,
-    parse_header_row,
+    parse_header_row_full,
     pause,
     skin_image_url,
 )
@@ -60,7 +60,7 @@ def main():
             pause()
             return
 
-        skin_name_idx, last_modified_idx = parse_header_row(header_row)
+        skin_name_idx, skin_quality_idx, last_modified_idx = parse_header_row_full(header_row)
         # 动态遍历表头中存在的全部槽位（兼容自动扩展出的 20+ 槽）
         all_skin_ids = sorted(set(last_modified_idx) & set(skin_name_idx))
 
@@ -106,16 +106,26 @@ def main():
                 total_skin_count += 1
 
                 skin_name = row_vals[nm_i] if nm_i < len(row_vals) else None
-                if skin_name is not None and str(skin_name).strip() != "":
-                    existing_names_norm.add(norm_skin_name(skin_name))
+                sname_str = str(skin_name).strip() if skin_name is not None else ""
+
+                qual_i = skin_quality_idx.get(skin_id)
+                skin_qual = row_vals[qual_i] if (qual_i is not None and qual_i < len(row_vals)) else None
+                squal_str = str(skin_qual).strip() if skin_qual is not None else ""
+
+                if sname_str:
+                    existing_names_norm.add(norm_skin_name(sname_str))
                     if skin_id == SKIN_START:
                         slot0_named = True
-                    continue
+                        continue
+                    # 01+ 槽若既有皮肤名又有皮肤品质（或旧表无品质列），跳过
+                    if qual_i is None or squal_str:
+                        continue
 
                 skins_to_open.append({
                     "skin_id": skin_id,
                     "url": skin_image_url(hero_id, skin_id),
                     "last_modified": last_modified,
+                    "existing_name": sname_str,
                 })
 
             if skins_to_open:
@@ -151,7 +161,7 @@ def main():
 
     # 没有需要处理的英雄：直接结束（不发任何网络请求）
     if not heroes:
-        print("没有需要处理的英雄，所有海报都已填写皮肤名。")
+        print("没有需要处理的英雄，所有海报都已填写皮肤名与品质。")
         pause()
         return
 
@@ -193,7 +203,12 @@ def main():
                     print("官网候选皮肤名参考：" + " / ".join(candidates))
 
             for skin in skins:
-                print(f"{skin['skin_id']:02d} → {skin['url']}")
+                hint = (
+                    f"（已有皮肤名：{skin['existing_name']}，待填品质）"
+                    if skin.get("existing_name")
+                    else ""
+                )
+                print(f"{skin['skin_id']:02d} → {skin['url']}{hint}")
 
                 # 打开浏览器前把这张海报的全画幅原图存进海报文件夹
                 save_poster(skin["url"])

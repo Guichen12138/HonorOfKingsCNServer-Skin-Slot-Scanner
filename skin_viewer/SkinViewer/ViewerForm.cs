@@ -485,6 +485,12 @@ internal sealed class ViewerForm : Form
         _txtLog.AppendText(line);
     }
 
+    private static string FormatSkinWithQuality(SkinRecord r, string emptyFallback = "（待命名）")
+    {
+        if (string.IsNullOrEmpty(r.SkinName)) return emptyFallback;
+        return string.IsNullOrEmpty(r.SkinQuality) ? r.SkinName : $"{r.SkinName} [{r.SkinQuality}]";
+    }
+
     private SheetSnapshot? RefreshLocalSummary()
     {
         if (IsDisposed) return null;
@@ -501,7 +507,7 @@ internal sealed class ViewerForm : Form
             _lblLocalStats.Text = $"本地表格统计：共 {snap.HeroCount} 位英雄 · {snap.SkinCount} 款皮肤";
             if (snap.LatestSkin is { } last)
             {
-                string sname = string.IsNullOrEmpty(last.SkinName) ? $"{last.SkinId:D2}槽(待命名)" : last.SkinName;
+                string sname = FormatSkinWithQuality(last, $"{last.SkinId:D2}槽(待命名)");
                 _lblLatestRecord.Text = $"最近入表记录：{last.LastModified}  ·  {last.HeroId:D3} {last.HeroName} - {sname}";
             }
             else
@@ -599,39 +605,54 @@ internal sealed class ViewerForm : Form
                     _btnApplyExcel.Enabled = true;
                     SetPill($"发现 {diff.TotalChangeCount} 处更新", "update");
 
-                    AppendLog("============================================================");
-                    AppendLog($"检测到仓库表格有更新！（新增皮肤 {diff.Added.Count} · 补充命名 {diff.Named.Count} · 名称修正 {diff.Renamed.Count} · 时间刷新 {diff.TimeUpdated.Count}）");
-                    AppendLog("点击上方绿色「更新本地 Excel 表格」按钮即可同步到本地：");
-                    AppendLog("------------------------------------------------------------");
+                    int qualTotal = diff.QualityAdded.Count + diff.QualityChanged.Count;
+                    var sb = new System.Text.StringBuilder(2048);
+                    sb.AppendLine("============================================================");
+                    sb.AppendLine($"检测到仓库表格有更新！（新增皮肤 {diff.Added.Count} · 补充命名 {diff.Named.Count} · 补充/变更品质 {qualTotal} · 名称修正 {diff.Renamed.Count} · 时间刷新 {diff.TimeUpdated.Count}）");
+                    sb.AppendLine("点击上方绿色「更新本地 Excel 表格」按钮即可同步到本地：");
+                    sb.AppendLine("------------------------------------------------------------");
 
                     foreach (var (hid, oldHn, newHn) in diff.HeroNamed)
                     {
-                        AppendLog($"  [英雄命名] {hid:D3}：{oldHn} → {newHn}");
+                        sb.AppendLine($"  [英雄命名] {hid:D3}：{oldHn} → {newHn}");
                     }
                     foreach (var r in diff.Added)
                     {
-                        string nm = string.IsNullOrEmpty(r.SkinName) ? "（待命名）" : r.SkinName;
-                        AppendLog($"  [新增皮肤] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽：{nm}  ({r.LastModified})");
+                        string nm = FormatSkinWithQuality(r);
+                        sb.AppendLine($"  [新增皮肤] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽：{nm}  ({r.LastModified})");
                     }
                     foreach (var (_, r) in diff.Named)
                     {
-                        AppendLog($"  [补充命名] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽 → {r.SkinName}");
+                        sb.AppendLine($"  [补充命名] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽 → {FormatSkinWithQuality(r)}");
+                    }
+                    foreach (var (_, r) in diff.QualityAdded)
+                    {
+                        string nm = string.IsNullOrEmpty(r.SkinName) ? "" : $"（{r.SkinName}）";
+                        sb.AppendLine($"  [补充品质] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽{nm} → [{r.SkinQuality}]");
+                    }
+                    foreach (var (l, r) in diff.QualityChanged)
+                    {
+                        string nm = string.IsNullOrEmpty(r.SkinName) ? "" : $"（{r.SkinName}）";
+                        string lq = string.IsNullOrEmpty(l.SkinQuality) ? "未标" : l.SkinQuality;
+                        string rq = string.IsNullOrEmpty(r.SkinQuality) ? "清空" : r.SkinQuality;
+                        sb.AppendLine($"  [品质修正] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽{nm}：{lq} → {rq}");
                     }
                     foreach (var (l, r) in diff.Renamed)
                     {
-                        AppendLog($"  [名称修正] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽：{l.SkinName} → {r.SkinName}");
+                        sb.AppendLine($"  [名称修正] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽：{l.SkinName} → {r.SkinName}");
                     }
                     foreach (var (l, r) in diff.TimeUpdated)
                     {
-                        string nm = string.IsNullOrEmpty(r.SkinName) ? "" : $"（{r.SkinName}）";
-                        AppendLog($"  [原画更新] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽{nm}：{l.LastModified} → {r.LastModified}");
+                        string nm = string.IsNullOrEmpty(r.SkinName) ? "" : $"（{FormatSkinWithQuality(r)}）";
+                        sb.AppendLine($"  [原画更新] {r.HeroId:D3} {r.HeroName} · {r.SkinId:D2}槽{nm}：{l.LastModified} → {r.LastModified}");
                     }
                     foreach (var l in diff.Removed)
                     {
-                        string nm = string.IsNullOrEmpty(l.SkinName) ? "（未命名）" : l.SkinName;
-                        AppendLog($"  [移除槽位] {l.HeroId:D3} {l.HeroName} · {l.SkinId:D2}槽：{nm}");
+                        string nm = FormatSkinWithQuality(l, "（未命名）");
+                        sb.AppendLine($"  [移除槽位] {l.HeroId:D3} {l.HeroName} · {l.SkinId:D2}槽：{nm}");
                     }
-                    AppendLog("============================================================");
+                    sb.Append("============================================================");
+                    AppendLog(sb.ToString());
                 }
             }
         }

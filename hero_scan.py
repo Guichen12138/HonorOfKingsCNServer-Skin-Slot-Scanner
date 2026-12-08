@@ -17,9 +17,9 @@ from common import (
     EXCEL_FILE,
     SKIN_END,
     SKIN_START,
+    ensure_slot_columns_ordered,
     fetch_official_hero_names as _common_fetch_hero_names,
     is_priority_hero_band,
-    parse_header_columns,
     skin_image_url,
 )
 
@@ -720,23 +720,14 @@ def _load_or_create_excel():
         ws = wb.active
         ws.title = "皮肤资源"
 
-    # 确保基本表头存在
-    ws.cell(row=1, column=1, value="英雄编号")
-    ws.cell(row=1, column=2, value="英雄名字")
-
-    skin_name_columns, last_modified_columns = parse_header_columns(ws)
-
-    # 增加缺失的皮肤格子列
-    for skin_id in range(SKIN_START, SKIN_END + 1):
-        if skin_id not in skin_name_columns:
-            new_col = ws.max_column + 1
-            ws.cell(row=1, column=new_col, value=f"{skin_id:02d}-皮肤名")
-            skin_name_columns[skin_id] = new_col
-
-        if skin_id not in last_modified_columns:
-            new_col = ws.max_column + 1
-            ws.cell(row=1, column=new_col, value=f"{skin_id:02d}-Last-Modified")
-            last_modified_columns[skin_id] = new_col
+    # 确保基本表头与皮肤列（00 槽无品质列，01+ 槽含「XX-皮肤品质」列）顺序完整
+    (
+        ws,
+        schema_migrated,
+        skin_name_columns,
+        skin_quality_columns,
+        last_modified_columns,
+    ) = ensure_slot_columns_ordered(wb, ws, SKIN_END)
 
     # 找已有英雄
     hero_rows = {}
@@ -754,7 +745,9 @@ def _load_or_create_excel():
         wb,
         ws,
         excel_existed,
+        schema_migrated,
         skin_name_columns,
+        skin_quality_columns,
         last_modified_columns,
         hero_rows,
     )
@@ -869,7 +862,9 @@ def main():
         wb,
         ws,
         excel_existed,
+        schema_migrated,
         skin_name_columns,
+        skin_quality_columns,
         last_modified_columns,
         hero_rows,
     ) = excel_holder["data"]
@@ -914,19 +909,17 @@ def main():
         max(skin_name_columns, default=SKIN_END),
         max(last_modified_columns, default=SKIN_END),
     )
-    added_slot_cols = 0
+    added_slot_cols = 1 if schema_migrated else 0
 
-    for sid in range(SKIN_START, max_table_skin + 1):
-        if sid not in skin_name_columns:
-            new_col = ws.max_column + 1
-            ws.cell(row=1, column=new_col, value=f"{sid:02d}-皮肤名")
-            skin_name_columns[sid] = new_col
-            added_slot_cols += 1
-
-        if sid not in last_modified_columns:
-            new_col = ws.max_column + 1
-            ws.cell(row=1, column=new_col, value=f"{sid:02d}-Last-Modified")
-            last_modified_columns[sid] = new_col
+    if max_table_skin > max(last_modified_columns, default=SKIN_START):
+        (
+            ws,
+            expanded,
+            skin_name_columns,
+            skin_quality_columns,
+            last_modified_columns,
+        ) = ensure_slot_columns_ordered(wb, ws, max_table_skin)
+        if expanded:
             added_slot_cols += 1
 
     # 记录变更明细，汇总输出并用于同步已更新的本地海报
@@ -982,6 +975,9 @@ def main():
                     name_cell = ws.cell(row=row, column=name_col)
                     time_cell.fill = cell_fill
                     name_cell.fill = cell_fill
+                    qual_col = skin_quality_columns.get(skin_id)
+                    if qual_col is not None:
+                        ws.cell(row=row, column=qual_col).fill = cell_fill
 
                     is_new = old_time is None or str(old_time).strip() == ""
                     if is_new:
@@ -1078,6 +1074,9 @@ def main():
             name_col = skin_name_columns[skin_id]
             time_col = last_modified_columns[skin_id]
             ws.column_dimensions[get_column_letter(name_col)].width = 18
+            qual_col = skin_quality_columns.get(skin_id)
+            if qual_col is not None:
+                ws.column_dimensions[get_column_letter(qual_col)].width = 12
             ws.column_dimensions[get_column_letter(time_col)].width = 22
 
         ws.freeze_panes = "C2"

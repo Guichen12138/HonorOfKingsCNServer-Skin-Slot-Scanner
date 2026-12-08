@@ -14,7 +14,8 @@ internal sealed record SkinRecord(
     string HeroName,
     int SkinId,
     string SkinName,
-    string LastModified);
+    string LastModified,
+    string SkinQuality = "");
 
 internal sealed class SheetSnapshot
 {
@@ -30,12 +31,15 @@ internal sealed class SheetDiff
     public List<SkinRecord> Added { get; } = new();
     public List<(SkinRecord OldRec, SkinRecord NewRec)> Named { get; } = new();
     public List<(SkinRecord OldRec, SkinRecord NewRec)> Renamed { get; } = new();
+    public List<(SkinRecord OldRec, SkinRecord NewRec)> QualityAdded { get; } = new();
+    public List<(SkinRecord OldRec, SkinRecord NewRec)> QualityChanged { get; } = new();
     public List<(SkinRecord OldRec, SkinRecord NewRec)> TimeUpdated { get; } = new();
     public List<SkinRecord> Removed { get; } = new();
     public List<(int HeroId, string OldName, string NewName)> HeroNamed { get; } = new();
 
     public int TotalChangeCount =>
-        Added.Count + Named.Count + Renamed.Count + TimeUpdated.Count + Removed.Count + HeroNamed.Count;
+        Added.Count + Named.Count + Renamed.Count + QualityAdded.Count + QualityChanged.Count
+        + TimeUpdated.Count + Removed.Count + HeroNamed.Count;
 
     public bool HasAnyChange => TotalChangeCount > 0;
 }
@@ -97,11 +101,12 @@ internal static class XlsxParser
         using var reader = XmlReader.Create(sheetStream, XmlSettings);
 
         var skinNameCols = new Dictionary<int, int>();
+        var skinQualCols = new Dictionary<int, int>();
         var lmCols = new Dictionary<int, int>();
         int[] sortedSkinIds = Array.Empty<int>();
         var skins = new Dictionary<(int, int), SkinRecord>(1024);
         var heroNames = new Dictionary<int, string>(160);
-        var rowCells = new Dictionary<int, (string Value, bool IsNumericCell)>(48);
+        var rowCells = new Dictionary<int, (string Value, bool IsNumericCell)>(64);
 
         int heroCount = 0;
         SkinRecord? latest = null;
@@ -130,6 +135,11 @@ internal static class XlsxParser
                     {
                         if (int.TryParse(h.Substring(0, dash), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid))
                             skinNameCols[sid] = colIdx;
+                    }
+                    else if (h.EndsWith("-皮肤品质", StringComparison.Ordinal))
+                    {
+                        if (int.TryParse(h.Substring(0, dash), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sid) && sid > 0)
+                            skinQualCols[sid] = colIdx;
                     }
                     else if (h.EndsWith("-Last-Modified", StringComparison.Ordinal))
                     {
@@ -175,7 +185,13 @@ internal static class XlsxParser
                     sname = snCell.Value.Trim();
                 }
 
-                var rec = new SkinRecord(heroId, resolvedHeroName, sid, sname, lm);
+                string squal = "";
+                if (sid > 0 && skinQualCols.TryGetValue(sid, out int sqCol) && rowCells.TryGetValue(sqCol, out var sqCell))
+                {
+                    squal = sqCell.Value.Trim();
+                }
+
+                var rec = new SkinRecord(heroId, resolvedHeroName, sid, sname, lm, squal);
                 skins[(heroId, sid)] = rec;
 
                 if (latest is null || string.CompareOrdinal(rec.LastModified, latest.LastModified) > 0)
@@ -230,13 +246,27 @@ internal static class XlsxParser
             }
             else if (inLocal && inRemote && l is not null && r is not null)
             {
+                bool newlyNamed = false;
                 if (string.IsNullOrEmpty(l.SkinName) && !string.IsNullOrEmpty(r.SkinName))
                 {
                     diff.Named.Add((l, r));
+                    newlyNamed = true;
                 }
                 else if (!string.Equals(l.SkinName, r.SkinName, StringComparison.Ordinal))
                 {
                     diff.Renamed.Add((l, r));
+                }
+
+                if (!newlyNamed && !string.Equals(l.SkinQuality, r.SkinQuality, StringComparison.Ordinal))
+                {
+                    if (string.IsNullOrEmpty(l.SkinQuality) && !string.IsNullOrEmpty(r.SkinQuality))
+                    {
+                        diff.QualityAdded.Add((l, r));
+                    }
+                    else
+                    {
+                        diff.QualityChanged.Add((l, r));
+                    }
                 }
 
                 if (!string.Equals(l.LastModified, r.LastModified, StringComparison.Ordinal))
