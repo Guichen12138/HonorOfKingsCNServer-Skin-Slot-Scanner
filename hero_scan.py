@@ -897,6 +897,7 @@ def main():
     new_heroes = 0
     new_records = 0
     updated_records = 0
+    healed_cells = 0
 
     # 动态补充超出 SKIN_END 的表头列（配合尾部自适应续探，突破 19 槽上限）
     max_found_skin = max(
@@ -960,42 +961,56 @@ def main():
 
             # Last-Modified：以服务器最新值为准；非字符串单元格也强制自愈为文本
             if last_modified:
-                if (
-                    old_time is None
-                    or not isinstance(old_time, str)
-                    or str(old_time).strip() != str(last_modified).strip()
-                ):
+                old_time_str = str(old_time).strip() if old_time is not None else ""
+                new_time_str = str(last_modified).strip()
+                time_changed = old_time_str != new_time_str
+                needs_type_heal = old_time is not None and not isinstance(old_time, str)
+
+                if time_changed or needs_type_heal:
                     time_cell = ws.cell(
                         row=row,
                         column=time_col,
-                        value=last_modified,
+                        value=new_time_str,
                     )
                     time_cell.number_format = "@"
+                    if not time_changed:
+                        healed_cells += 1
 
+                if time_changed:
                     name_cell = ws.cell(row=row, column=name_col)
                     time_cell.fill = cell_fill
                     name_cell.fill = cell_fill
-                    qual_col = skin_quality_columns.get(skin_id)
-                    if qual_col is not None:
-                        ws.cell(row=row, column=qual_col).fill = cell_fill
 
-                    is_new = old_time is None or str(old_time).strip() == ""
+                    qual_col = skin_quality_columns.get(skin_id)
+                    old_qual_str = ""
+                    if qual_col is not None:
+                        qual_cell = ws.cell(row=row, column=qual_col)
+                        if qual_cell.value is not None:
+                            old_qual_str = str(qual_cell.value).strip()
+                        # Last-Modified 出现新值（如老皮肤优化重做升级品质）时，
+                        # 自动清空对应的皮肤品质并高亮，使其重新进入看图工作台勾选品质
+                        if qual_cell.value is not None and str(qual_cell.value).strip() != "":
+                            qual_cell.value = None
+                        qual_cell.fill = cell_fill
+
+                    is_new = old_time_str == ""
                     if is_new:
                         new_records += 1
                         if skin_id == SKIN_START and hero_id not in counted_new_heroes:
                             new_heroes += 1
                             counted_new_heroes.add(hero_id)
-                        added_items.append((hero_id, row, skin_id, last_modified))
+                        added_items.append((hero_id, row, skin_id, new_time_str))
                     else:
                         updated_records += 1
                         updated_items.append((
                             hero_id,
                             row,
                             skin_id,
-                            str(old_time).strip(),
-                            last_modified,
+                            old_time_str,
+                            new_time_str,
                             has_skin_name,
                             str(skin_name).strip() if has_skin_name else "",
+                            old_qual_str,
                         ))
 
     # ========================================================
@@ -1052,6 +1067,7 @@ def main():
         new_heroes
         or new_records
         or updated_records
+        or healed_cells
         or auto_named
         or added_slot_cols
     )
@@ -1119,11 +1135,18 @@ def main():
 
     if updated_items:
         print("—— 本次更新格子 ——")
-        for hid, r, sid, old_lm, new_lm, has_name, sname in updated_items:
-            tag = f"（{sname}）" if sname else ""
+        for hid, r, sid, old_lm, new_lm, has_name, sname, old_qual in updated_items:
+            if sname and old_qual:
+                tag = f"（{sname}，原品质「{old_qual}」已清空待重填）"
+            elif sname:
+                tag = f"（{sname}）"
+            elif old_qual:
+                tag = f"（原品质「{old_qual}」已清空待重填）"
+            else:
+                tag = ""
             print(f"  [更新] {_hero_label(hid, r)} · {sid:02d}槽{tag}：{old_lm} → {new_lm}")
-            # 已命名皮肤不会被 skin_scan 打开，若本机有 poster_save 则顺带刷新本地原画
-            if has_name and _save_poster is not None:
+            # 原画有更新时顺带刷新本机海报缓存，确保进入看图工作台重填品质时展示最新原画
+            if _save_poster is not None:
                 _save_poster(skin_image_url(hid, sid))
 
     # ========================================================
@@ -1163,7 +1186,7 @@ def main():
         f"Excel：{EXCEL_FILE}"
         "（已有皮肤名不会被修改；"
         "已有 Last-Modified 以服务器最新值为准，"
-        "有更新会自动刷新并高亮）"
+        "有更新会自动刷新时间、清空对应皮肤品质并高亮，供重新确认品质）"
     )
 
     try:
