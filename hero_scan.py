@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import concurrent.futures
+import hashlib
 import json
 import os
 import random
@@ -7,6 +8,8 @@ import subprocess
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -27,8 +30,9 @@ from common import (
 # 仅在「已命名皮肤的 Last-Modified 更新」时顺带刷新本地海报，
 # 没有 poster_save.py 时自动跳过，不影响 GitHub 仓库的独立运行。
 try:
-    from poster_save import save_poster as _save_poster
+    from poster_save import HOK_POST_DIR as _HOK_POST_DIR, save_poster as _save_poster
 except ImportError:
+    _HOK_POST_DIR = ""
     _save_poster = None
 
 
@@ -292,11 +296,17 @@ def check_skin(hero_id, skin_id):
                 except Exception:
                     pass
 
+                raw_etag = (response.headers.get("ETag") or "").strip()
+                if raw_etag.upper().startswith("W/"):
+                    raw_etag = raw_etag[2:].strip()
+                etag = raw_etag.strip('"').lower()
+
                 return {
                     "hero_id": hero_id,
                     "skin_id": skin_id,
                     "exists": True,
                     "last_modified": last_modified,
+                    "etag": etag,
                 }
 
             finally:
@@ -579,7 +589,122 @@ def _rotate_log_if_needed(path, max_bytes=CS_LOG_MAX_BYTES):
         pass
 
 
-def scan_with_cs(total_heroes):
+def _local_poster_matches_etag(hero_id, skin_id, server_etag):
+    """若本机海报库存在该槽位原画且 SHA-1 与服务器 40 位 ETag 一致，说明原画字节未变"""
+    if not _HOK_POST_DIR or not server_etag or len(server_etag) != 40:
+        return False
+    path = os.path.join(_HOK_POST_DIR, f"30{hero_id:03d}{skin_id:02d}.jpg")
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < 1024:
+            return False
+        h = hashlib.sha1()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest().lower() == server_etag.lower()
+    except OSError:
+        return False
+
+
+def _quick_read_known_heroes(excel_path):
+    """
+    用纯标准库 zipfile + XML 在 ~30ms 内抽出表内已有 00 槽的活跃英雄编号，
+    供 hero_scan_cs 第 0 毫秒全扇出（零 openpyxl 启动开销）。
+    """
+    if not os.path.exists(excel_path):
+        return []
+    known = []
+    try:
+        with zipfile.ZipFile(excel_path, "r") as zf:
+            names = zf.namelist()
+            shared = []
+            if "xl/sharedStrings.xml" in names:
+                with zf.open("xl/sharedStrings.xml") as sf:
+                    for _, elem in ET.iterparse(sf, events=("end",)):
+                        if elem.tag.endswith("}si") or elem.tag == "si":
+                            shared.append("".join(elem.itertext()))
+                            elem.clear()
+
+            sheet_name = "xl/worksheets/sheet1.xml"
+            if sheet_name not in names:
+                for n in names:
+                    if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"):
+                        sheet_name = n
+                        break
+                else:
+                    return []
+
+            def _cell_val(c_elem):
+                t = c_elem.attrib.get("t", "")
+                if t == "inlineStr":
+                    return "".join(c_elem.itertext()).strip()
+                v = None
+                for ch in c_elem:
+                    if ch.tag.endswith("}v") or ch.tag == "v":
+                        v = (ch.text or "").strip()
+                        break
+                if v is None:
+                    return ""
+                if t == "s":
+                    try:
+                        return shared[int(v)].strip()
+                    except (ValueError, IndexError):
+                        return ""
+                return v
+
+            def _col_ref(r_attr):
+                letters = []
+                for ch in r_attr:
+                    if ch.isalpha():
+                        letters.append(ch)
+                    else:
+                        break
+                return "".join(letters)
+
+            lm0_col = None
+            row_idx = 0
+            with zf.open(sheet_name) as shf:
+                for _, elem in ET.iterparse(shf, events=("end",)):
+                    if not (elem.tag.endswith("}row") or elem.tag == "row"):
+                        continue
+                    row_idx += 1
+                    if row_idx == 1:
+                        for c in elem:
+                            if not (c.tag.endswith("}c") or c.tag == "c"):
+                                continue
+                            if _cell_val(c) == f"{SKIN_START:02d}-Last-Modified":
+                                lm0_col = _col_ref(c.attrib.get("r", ""))
+                                break
+                        elem.clear()
+                        if not lm0_col:
+                            return []
+                        continue
+
+                    hid_str = ""
+                    has_lm0 = False
+                    for c in elem:
+                        if not (c.tag.endswith("}c") or c.tag == "c"):
+                            continue
+                        col_letters = _col_ref(c.attrib.get("r", ""))
+                        if col_letters == "A":
+                            hid_str = _cell_val(c)
+                        elif col_letters == lm0_col:
+                            has_lm0 = bool(_cell_val(c))
+                    elem.clear()
+                    if has_lm0 and hid_str:
+                        try:
+                            known.append(int(hid_str))
+                        except ValueError:
+                            pass
+    except Exception:
+        return []
+    return sorted(set(known))
+
+
+def scan_with_cs(total_heroes, known_heroes=None):
 
     """
     调用同目录的 hero_scan_cs.exe 扫描。
@@ -601,15 +726,19 @@ def scan_with_cs(total_heroes):
 
     with open(stderr_path, "a", encoding="utf-8") as stderr_fh:
 
+        cmd = [
+            CS_EXE,
+            str(HERO_START),
+            str(HERO_END),
+            str(CS_THREADS),
+            str(SKIN_START),
+            str(SKIN_END),
+        ]
+        if known_heroes:
+            cmd.append("--known=" + ",".join(str(h) for h in known_heroes))
+
         proc = subprocess.Popen(
-            [
-                CS_EXE,
-                str(HERO_START),
-                str(HERO_END),
-                str(CS_THREADS),
-                str(SKIN_START),
-                str(SKIN_END),
-            ],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=stderr_fh,
             text=True,
@@ -648,6 +777,7 @@ def scan_with_cs(total_heroes):
                     {
                         "skin_id": item["skin_id"],
                         "last_modified": item["lm"],
+                        "etag": item.get("etag", ""),
                         "exists": True,
                     }
                     for item in record.get("results", [])
@@ -800,12 +930,17 @@ def main():
 
     use_cs = os.path.exists(CS_EXE)
     cs_abnormal = False
+    known_heroes = _quick_read_known_heroes(EXCEL_FILE) if use_cs else []
 
     print(
         f"扫描范围：{HERO_START:03d}~{HERO_END:03d} 号、"
         f"皮肤槽 {SKIN_START:02d}~{SKIN_END:02d} · "
         f"扫描引擎："
-        + ("C#（hero_scan_cs.exe）" if use_cs else "Python 多线程")
+        + (
+            f"C#（hero_scan_cs.exe，已知 {len(known_heroes)} 英雄零等待直出）"
+            if use_cs and known_heroes
+            else ("C#（hero_scan_cs.exe）" if use_cs else "Python 多线程")
+        )
     )
 
     all_results = {}
@@ -825,7 +960,7 @@ def main():
                 interrupted,
                 completed,
                 cs_rc,
-            ) = scan_with_cs(total_heroes)
+            ) = scan_with_cs(total_heroes, known_heroes=known_heroes)
 
             if cs_rc not in (0, None) and not interrupted:
                 if completed == 0:
@@ -942,10 +1077,22 @@ def main():
             new_heroes += 1
             counted_new_heroes.add(hero_id)
 
+        # 统计同英雄不同槽位是否共享同一 ETag（如 CDN 重复上传同张原画）
+        etag_to_sids = {}
+        for _r in results:
+            _et = _r.get("etag") or ""
+            if len(_et) == 40:
+                etag_to_sids.setdefault(_et, []).append(_r["skin_id"])
+
         for result in results:
 
             skin_id = result["skin_id"]
             last_modified = result["last_modified"]
+            server_etag = result.get("etag") or ""
+            dup_sids = [
+                s for s in etag_to_sids.get(server_etag, [])
+                if s != skin_id
+            ] if server_etag else []
 
             if skin_id not in skin_name_columns or skin_id not in last_modified_columns:
                 continue
@@ -981,25 +1128,30 @@ def main():
                     time_cell.fill = cell_fill
                     name_cell.fill = cell_fill
 
+                    is_new = old_time_str == ""
+                    same_content = (
+                        not is_new
+                        and _local_poster_matches_etag(hero_id, skin_id, server_etag)
+                    )
+
                     qual_col = skin_quality_columns.get(skin_id)
                     old_qual_str = ""
                     if qual_col is not None:
                         qual_cell = ws.cell(row=row, column=qual_col)
                         if qual_cell.value is not None:
                             old_qual_str = str(qual_cell.value).strip()
-                        # Last-Modified 出现新值（如老皮肤优化重做升级品质）时，
-                        # 自动清空对应的皮肤品质并高亮，使其重新进入看图工作台勾选品质
-                        if qual_cell.value is not None and str(qual_cell.value).strip() != "":
+                        # 仅当原画实际内容发生变化（ETag 与本地海报 SHA-1 不一致）时才清空品质；
+                        # 若仅 CDN 刷新时间戳但原画字节完全一致，保留原有皮肤品质防误清
+                        if not same_content and qual_cell.value is not None and str(qual_cell.value).strip() != "":
                             qual_cell.value = None
                         qual_cell.fill = cell_fill
 
-                    is_new = old_time_str == ""
                     if is_new:
                         new_records += 1
                         if skin_id == SKIN_START and hero_id not in counted_new_heroes:
                             new_heroes += 1
                             counted_new_heroes.add(hero_id)
-                        added_items.append((hero_id, row, skin_id, new_time_str))
+                        added_items.append((hero_id, row, skin_id, new_time_str, dup_sids))
                     else:
                         updated_records += 1
                         updated_items.append((
@@ -1011,6 +1163,8 @@ def main():
                             has_skin_name,
                             str(skin_name).strip() if has_skin_name else "",
                             old_qual_str,
+                            same_content,
+                            dup_sids,
                         ))
 
     # ========================================================
@@ -1130,13 +1284,25 @@ def main():
 
     if added_items:
         print("—— 本次新增格子 ——")
-        for hid, r, sid, lm in added_items:
-            print(f"  [新增] {_hero_label(hid, r)} · {sid:02d}槽 ({lm})")
+        for hid, r, sid, lm, dup_sids in added_items:
+            dup_note = (
+                f" [重复原画：与 {'/'.join(f'{s:02d}' for s in dup_sids)} 槽一致]"
+                if dup_sids
+                else ""
+            )
+            print(f"  [新增] {_hero_label(hid, r)} · {sid:02d}槽 ({lm}){dup_note}")
 
     if updated_items:
         print("—— 本次更新格子 ——")
-        for hid, r, sid, old_lm, new_lm, has_name, sname, old_qual in updated_items:
-            if sname and old_qual:
+        for hid, r, sid, old_lm, new_lm, has_name, sname, old_qual, same_content, dup_sids in updated_items:
+            dup_note = (
+                f" [重复原画：与 {'/'.join(f'{s:02d}' for s in dup_sids)} 槽一致]"
+                if dup_sids
+                else ""
+            )
+            if same_content:
+                tag = f"（{sname}，原画未变，保留品质「{old_qual}」）" if (sname and old_qual) else "（原画未变，仅刷新时间）"
+            elif sname and old_qual:
                 tag = f"（{sname}，原品质「{old_qual}」已清空待重填）"
             elif sname:
                 tag = f"（{sname}）"
@@ -1144,9 +1310,9 @@ def main():
                 tag = f"（原品质「{old_qual}」已清空待重填）"
             else:
                 tag = ""
-            print(f"  [更新] {_hero_label(hid, r)} · {sid:02d}槽{tag}：{old_lm} → {new_lm}")
-            # 原画有更新时顺带刷新本机海报缓存，确保进入看图工作台重填品质时展示最新原画
-            if _save_poster is not None:
+            print(f"  [更新] {_hero_label(hid, r)} · {sid:02d}槽{tag}：{old_lm} → {new_lm}{dup_note}")
+            # 仅当原画实际变更时才重下本机海报缓存
+            if _save_poster is not None and not same_content:
                 _save_poster(skin_image_url(hid, sid))
 
     # ========================================================

@@ -57,6 +57,7 @@ internal static class Program
     static HttpClient Http = null!;
     static SemaphoreSlim Gate = null!;
     static bool UseRange = true;
+    static HashSet<int> KnownHeroes = new();
 
     // 429 全局冷却：任何任务撞到 429 就推后一个窗口，
     // 所有请求发出前先看一眼（对应 hero_scan.py 的 _note_429/_wait_throttle）
@@ -82,7 +83,7 @@ internal static class Program
     // 记录类型
     // --------------------------------------------------------
 
-    sealed record SkinResult(int SkinId, string? LastModified, bool Failed)
+    sealed record SkinResult(int SkinId, string? LastModified, bool Failed, string? ETag = null)
     {
         public bool Exists => LastModified is not null;
     }
@@ -91,14 +92,27 @@ internal static class Program
 
     static async Task<int> Main(string[] args)
     {
-        int start      = args.Length > 0 ? int.Parse(args[0], CultureInfo.InvariantCulture) : 1;
-        int end        = args.Length > 1 ? int.Parse(args[1], CultureInfo.InvariantCulture) : 999;
-        int threads    = args.Length > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 512;
-        int skinStart  = args.Length > 3 ? int.Parse(args[3], CultureInfo.InvariantCulture) : 0;
-        int skinEnd    = args.Length > 4 ? int.Parse(args[4], CultureInfo.InvariantCulture) : 19;
-        string ver     = args.Length > 5 ? args[5] : "h2";
-        bool warm      = args.Length > 6 && args[6] == "warm";
-        string rngArg  = args.Length > 7 ? args[7] : "range";
+        var posArgs = new List<string>(args.Length);
+        foreach (string arg in args)
+        {
+            if (arg.StartsWith("--known=", StringComparison.OrdinalIgnoreCase))
+            {
+                ParseKnownHeroes(arg.Substring("--known=".Length));
+            }
+            else
+            {
+                posArgs.Add(arg);
+            }
+        }
+
+        int start      = posArgs.Count > 0 ? int.Parse(posArgs[0], CultureInfo.InvariantCulture) : 1;
+        int end        = posArgs.Count > 1 ? int.Parse(posArgs[1], CultureInfo.InvariantCulture) : 999;
+        int threads    = posArgs.Count > 2 ? int.Parse(posArgs[2], CultureInfo.InvariantCulture) : 512;
+        int skinStart  = posArgs.Count > 3 ? int.Parse(posArgs[3], CultureInfo.InvariantCulture) : 0;
+        int skinEnd    = posArgs.Count > 4 ? int.Parse(posArgs[4], CultureInfo.InvariantCulture) : 19;
+        string ver     = posArgs.Count > 5 ? posArgs[5] : "h2";
+        bool warm      = posArgs.Count > 6 && posArgs[6] == "warm";
+        string rngArg  = posArgs.Count > 7 ? posArgs[7] : "range";
 
         if (threads < 1) threads = 1;
         UseRange = !string.Equals(rngArg, "full", StringComparison.OrdinalIgnoreCase);
@@ -185,7 +199,8 @@ internal static class Program
             $"\"requests\": {StatRequests}, \"ok200\": {StatOk200}, " +
             $"\"confirm404\": {StatConfirm404}, \"final404\": {StatFinal404}, " +
             $"\"retries\": {StatRetries}, \"failed\": {StatFailed}, " +
-            $"\"version\": \"{ver}\", \"threads\": {threads}, \"range\": {(UseRange ? "true" : "false")}}}");
+            $"\"version\": \"{ver}\", \"threads\": {threads}, \"range\": {(UseRange ? "true" : "false")}, " +
+            $"\"known\": {KnownHeroes.Count}}}");
 
         return 0;
     }
@@ -214,41 +229,29 @@ internal static class Program
 
     static async Task<HeroResult> ScanHeroAsync(int heroId, int skinStart, int skinEnd)
     {
-        var first = await CheckSkinAsync(heroId, skinStart);
-
-        if (!first.Exists && !first.Failed)
+        int totalSlots = skinEnd >= skinStart ? skinEnd - skinStart + 1 : 0;
+        if (totalSlots <= 0)
         {
-            // 00 槽 404：英雄编号不存在，跳过剩余槽位
             return new HeroResult(heroId, Array.Empty<SkinResult>(), 0);
         }
 
-        int remain = skinEnd > skinStart ? skinEnd - skinStart : 0;
-        var results = new List<SkinResult>(remain + 1);
+        var results = new List<SkinResult>(totalSlots);
         int failed = 0;
         int maxFound = -1;
 
-        if (first.Exists)
+        if (KnownHeroes.Contains(heroId))
         {
-            results.Add(first);
-            maxFound = first.SkinId;
-        }
-        else if (first.Failed)
-        {
-            failed++;
-        }
-
-        if (remain > 0)
-        {
-            var subTasks = new Task<SkinResult>[remain];
-            for (int i = 0; i < remain; i++)
+            // 已知活跃英雄：第 0 毫秒直接全量并发 00~19 槽，省掉等待 00 槽返回的 1 轮关键路径 RTT
+            var allTasks = new Task<SkinResult>[totalSlots];
+            for (int i = 0; i < totalSlots; i++)
             {
-                subTasks[i] = CheckSkinAsync(heroId, skinStart + 1 + i);
+                allTasks[i] = CheckSkinAsync(heroId, skinStart + i);
             }
 
-            var subResults = await Task.WhenAll(subTasks);
-            for (int i = 0; i < subResults.Length; i++)
+            var allResults = await Task.WhenAll(allTasks);
+            for (int i = 0; i < allResults.Length; i++)
             {
-                var r = subResults[i];
+                var r = allResults[i];
                 if (r.Exists)
                 {
                     results.Add(r);
@@ -257,6 +260,51 @@ internal static class Program
                 else if (r.Failed)
                 {
                     failed++;
+                }
+            }
+        }
+        else
+        {
+            var first = await CheckSkinAsync(heroId, skinStart);
+
+            if (!first.Exists && !first.Failed)
+            {
+                // 00 槽 404：英雄编号不存在，跳过剩余槽位
+                return new HeroResult(heroId, Array.Empty<SkinResult>(), 0);
+            }
+
+            if (first.Exists)
+            {
+                results.Add(first);
+                maxFound = first.SkinId;
+            }
+            else if (first.Failed)
+            {
+                failed++;
+            }
+
+            int remain = skinEnd > skinStart ? skinEnd - skinStart : 0;
+            if (remain > 0)
+            {
+                var subTasks = new Task<SkinResult>[remain];
+                for (int i = 0; i < remain; i++)
+                {
+                    subTasks[i] = CheckSkinAsync(heroId, skinStart + 1 + i);
+                }
+
+                var subResults = await Task.WhenAll(subTasks);
+                for (int i = 0; i < subResults.Length; i++)
+                {
+                    var r = subResults[i];
+                    if (r.Exists)
+                    {
+                        results.Add(r);
+                        if (r.SkinId > maxFound) maxFound = r.SkinId;
+                    }
+                    else if (r.Failed)
+                    {
+                        failed++;
+                    }
                 }
             }
         }
@@ -418,6 +466,7 @@ internal static class Program
                 }
 
                 string? lastModified = ReadLastModified(response);
+                string? etag = ReadETag(response);
                 response.Dispose();
                 response = null;
                 Gate.Release();
@@ -439,7 +488,7 @@ internal static class Program
                 }
 
                 Interlocked.Increment(ref StatOk200);
-                return new SkinResult(skinId, lastModified, Failed: false);
+                return new SkinResult(skinId, lastModified, Failed: false, ETag: etag);
             }
             catch (Exception ex)
             {
@@ -503,6 +552,38 @@ internal static class Program
         }
 
         return null;
+    }
+
+    static string? ReadETag(HttpResponseMessage response)
+    {
+        string? raw = response.Headers.ETag?.Tag;
+        if (string.IsNullOrEmpty(raw) && response.Headers.TryGetValues("ETag", out var values))
+        {
+            raw = values.FirstOrDefault();
+        }
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+        string cleaned = raw.Trim();
+        if (cleaned.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            cleaned = cleaned.Substring(2).Trim();
+        }
+        cleaned = cleaned.Trim('"').ToLowerInvariant();
+        return cleaned.Length > 0 ? cleaned : null;
+    }
+
+    static void ParseKnownHeroes(string csv)
+    {
+        if (string.IsNullOrWhiteSpace(csv)) return;
+        foreach (string part in csv.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (int.TryParse(part.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int id))
+            {
+                KnownHeroes.Add(id);
+            }
+        }
     }
 
     static bool MayBeStaleCache(HttpResponseMessage response)
@@ -580,18 +661,29 @@ internal static class Program
         var ids = new int[count];
         int writeIdx = 0;
 
+        // 1) 已知活跃英雄最先派发（第 0 毫秒直接 20 槽全扇出）
         for (int i = 0; i < count; i++)
         {
             int id = start + i;
-            if (IsPriorityHeroBand(id))
+            if (KnownHeroes.Contains(id))
             {
                 ids[writeIdx++] = id;
             }
         }
+        // 2) 其余活跃号段其次派发
         for (int i = 0; i < count; i++)
         {
             int id = start + i;
-            if (!IsPriorityHeroBand(id))
+            if (!KnownHeroes.Contains(id) && IsPriorityHeroBand(id))
+            {
+                ids[writeIdx++] = id;
+            }
+        }
+        // 3) 剩余号段最后派发
+        for (int i = 0; i < count; i++)
+        {
+            int id = start + i;
+            if (!KnownHeroes.Contains(id) && !IsPriorityHeroBand(id))
             {
                 ids[writeIdx++] = id;
             }
@@ -627,6 +719,10 @@ internal static class Program
                 writer.WriteStartObject();
                 writer.WriteNumber("skin_id", r.SkinId);
                 writer.WriteString("lm", r.LastModified);
+                if (!string.IsNullOrEmpty(r.ETag))
+                {
+                    writer.WriteString("etag", r.ETag);
+                }
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
