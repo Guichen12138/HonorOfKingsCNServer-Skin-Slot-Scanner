@@ -8,7 +8,7 @@
 //     {"hero_id":105,"failed":0,"results":[{"skin_id":0,"lm":"2020-04-26 11:44:26"},...]}
 //
 // results 只包含实际存在（200/206 且有 Last-Modified）的格子；
-// failed 是这一英雄重试完仍失败的格子数。
+// failed 是这一英雄重试完仍失败的格子数。failed_slots 列出需单独复核的槽号。
 // 00 槽 404 的空号英雄输出 {"hero_id":n,"failed":0,"results":[]}。
 //
 // 扫描语义和 hero_scan.py 的 requests 版逐条对应：
@@ -43,7 +43,6 @@ internal static class Program
     const double RETRY_DELAY = 0.5; // 每次重试前的等待秒数（按次数递增）
     const int TIMEOUT_MS = 10_000;  // 请求超时
     const int THROTTLE_MS = 1_000;  // 429 全局冷却窗口
-    const int TAIL_TRIGGER_MARGIN = 2; // 命中 >= skinEnd - 2 时触发尾部自适应续探
     const int TAIL_STOP_MISSES = 4;    // 连续 4 个槽位 404 即停（覆盖已知 3 槽空洞）
     const int MAX_DYNAMIC_SKIN = 99;   // 30{hero:D3}{skin:D2}.jpg 最大支持 99 槽
 
@@ -57,7 +56,11 @@ internal static class Program
     static HttpClient Http = null!;
     static SemaphoreSlim Gate = null!;
     static bool UseRange = true;
-    static HashSet<int> KnownHeroes = new();
+    static readonly HashSet<int> KnownHeroes = new();
+    static readonly Dictionary<int, int> KnownEnds = new();
+    static long Http1Responses, Http2Responses;
+    static int Forbidden;
+    const int ForbiddenLimit = 5;
 
     // 429 全局冷却：任何任务撞到 429 就推后一个窗口，
     // 所有请求发出前先看一眼（对应 hero_scan.py 的 _note_429/_wait_throttle）
@@ -88,7 +91,10 @@ internal static class Program
         public bool Exists => LastModified is not null;
     }
 
-    sealed record HeroResult(int HeroId, IReadOnlyList<SkinResult> Results, int Failed);
+    sealed record HeroResult(int HeroId, IReadOnlyList<SkinResult> Results, List<int> FailedSlots)
+    {
+        public int Failed => FailedSlots.Count;
+    }
 
     static async Task<int> Main(string[] args)
     {
@@ -98,6 +104,16 @@ internal static class Program
             if (arg.StartsWith("--known=", StringComparison.OrdinalIgnoreCase))
             {
                 ParseKnownHeroes(arg.Substring("--known=".Length));
+            }
+            else if (arg.StartsWith("--ends=", StringComparison.Ordinal))
+            {
+                foreach (string pair in arg.Substring(7).Split(','))
+                {
+                    var parts = pair.Split(':');
+                    if (parts.Length == 2 && int.TryParse(parts[0], out int id)
+                        && int.TryParse(parts[1], out int endSlot) && endSlot <= MAX_DYNAMIC_SKIN)
+                        KnownEnds[id] = endSlot;
+                }
             }
             else
             {
@@ -172,7 +188,7 @@ internal static class Program
         for (int i = 0; i < count; i++)
         {
             int id = orderedIds[i];
-            tasks[i] = ScanAndEmitAsync(id, skinStart, skinEnd);
+            tasks[i] = ScanAndEmitAsync(id, skinStart, Math.Max(skinEnd, KnownEnds.GetValueOrDefault(id)));
         }
 
         try
@@ -199,7 +215,7 @@ internal static class Program
             $"\"requests\": {StatRequests}, \"ok200\": {StatOk200}, " +
             $"\"confirm404\": {StatConfirm404}, \"final404\": {StatFinal404}, " +
             $"\"retries\": {StatRetries}, \"failed\": {StatFailed}, " +
-            $"\"version\": \"{ver}\", \"threads\": {threads}, \"range\": {(UseRange ? "true" : "false")}, " +
+            $"\"requested\": \"{ver}\", \"http1\": {Http1Responses}, \"http2\": {Http2Responses}, \"forbidden\": {Forbidden}, \"threads\": {threads}, \"range\": {(UseRange ? "true" : "false")}, " +
             $"\"known\": {KnownHeroes.Count}}}");
 
         return 0;
@@ -232,11 +248,11 @@ internal static class Program
         int totalSlots = skinEnd >= skinStart ? skinEnd - skinStart + 1 : 0;
         if (totalSlots <= 0)
         {
-            return new HeroResult(heroId, Array.Empty<SkinResult>(), 0);
+            return new HeroResult(heroId, Array.Empty<SkinResult>(), new List<int>());
         }
 
         var results = new List<SkinResult>(totalSlots);
-        int failed = 0;
+        var failed = new List<int>();
         int maxFound = -1;
 
         if (KnownHeroes.Contains(heroId))
@@ -259,7 +275,7 @@ internal static class Program
                 }
                 else if (r.Failed)
                 {
-                    failed++;
+                    failed.Add(r.SkinId);
                 }
             }
         }
@@ -270,7 +286,7 @@ internal static class Program
             if (!first.Exists && !first.Failed)
             {
                 // 00 槽 404：英雄编号不存在，跳过剩余槽位
-                return new HeroResult(heroId, Array.Empty<SkinResult>(), 0);
+                return new HeroResult(heroId, Array.Empty<SkinResult>(), new List<int>());
             }
 
             if (first.Exists)
@@ -280,7 +296,9 @@ internal static class Program
             }
             else if (first.Failed)
             {
-                failed++;
+                failed.Add(first.SkinId);
+                if (Volatile.Read(ref Forbidden) > 0)
+                    return new HeroResult(heroId, results, failed);
             }
 
             int remain = skinEnd > skinStart ? skinEnd - skinStart : 0;
@@ -303,15 +321,15 @@ internal static class Program
                     }
                     else if (r.Failed)
                     {
-                        failed++;
+                        failed.Add(r.SkinId);
                     }
                 }
             }
         }
 
-        // 尾部自适应续探：当有效槽位逼近 skinEnd（如 >= 17 槽）时，
-        // 自动向后成批探测直到连续 4 个 404，防止未来突破 19 槽漏扫
-        if (maxFound >= skinEnd - TAIL_TRIGGER_MARGIN && skinEnd < MAX_DYNAMIC_SKIN)
+        // 只有确认的 404 才计入连续空槽，失败的请求不能截断续探。
+        foreach (int sid in failed) maxFound = Math.Max(maxFound, sid);
+        if (maxFound >= skinStart && skinEnd - maxFound < TAIL_STOP_MISSES && skinEnd < MAX_DYNAMIC_SKIN)
         {
             int nextSlot = skinEnd + 1;
             int consecutiveMisses = skinEnd - maxFound;
@@ -344,7 +362,7 @@ internal static class Program
                     }
                     else if (r.Failed)
                     {
-                        failed++;
+                        failed.Add(r.SkinId);
                         batchFailed = true;
                         consecutiveMisses = 0;
                     }
@@ -392,13 +410,24 @@ internal static class Program
                 await Gate.WaitAsync();
                 gateHeld = true;
 
+                if (Volatile.Read(ref Forbidden) >= ForbiddenLimit)
+                {
+                    Gate.Release();
+                    Interlocked.Increment(ref StatFailed);
+                    return new SkinResult(skinId, null, Failed: true);
+                }
+
                 // 首次请求不带缓存标记，让边缘节点正常命中；
                 // 重试才带上，强制回源拿最新结果
                 string requestUrl = attempt > 1
                     ? url + "?_=" + CacheBuster
                     : url;
 
-                using var request = new HttpRequestMessage(HttpMethod.Get, requestUrl);
+                using var request = new HttpRequestMessage(HttpMethod.Get, requestUrl)
+                {
+                    Version = Http.DefaultRequestVersion,
+                    VersionPolicy = Http.DefaultVersionPolicy,
+                };
                 if (useRange)
                 {
                     request.Headers.Range = FirstByteRange;
@@ -408,7 +437,10 @@ internal static class Program
                 response = await Http.SendAsync(
                     request, HttpCompletionOption.ResponseHeadersRead);
 
+                if (response.Version.Major == 2) Interlocked.Increment(ref Http2Responses);
+                else Interlocked.Increment(ref Http1Responses);
                 int status = (int)response.StatusCode;
+                if (status == 403) Interlocked.Increment(ref Forbidden);
 
                 // 极端保护：若遇 0 字节文件导致 416，去掉 Range 立即重试
                 if (status == 416 && useRange)
@@ -424,8 +456,8 @@ internal static class Program
                 }
 
                 // 429 / 5xx 是临时繁忙或限流，要重试；
-                // 其余非 200/206 才是真的不存在
-                if (status == 429 || (status >= 500 && status < 600))
+                // 408 同样允许有限重试，只有 404 能判空。
+                if (status == 408 || status == 429 || (status >= 500 && status < 600))
                 {
                     response.Dispose();
                     response = null;
@@ -461,6 +493,12 @@ internal static class Program
                         continue;
                     }
 
+                    if (status != 404)
+                    {
+                        Interlocked.Increment(ref StatFailed);
+                        LogError($"{heroId}/{skinId}: HTTP {status}");
+                        return new SkinResult(skinId, null, Failed: true);
+                    }
                     Interlocked.Increment(ref StatFinal404);
                     return new SkinResult(skinId, null, Failed: false);
                 }
@@ -483,7 +521,7 @@ internal static class Program
                     }
 
                     Interlocked.Increment(ref StatFailed);
-                    LogError($"{heroId}/{skinId}: HTTP {status} missing Last-Modified");
+                    LogError($"{heroId}/{skinId}: HTTP {status} missing or invalid Last-Modified");
                     return new SkinResult(skinId, null, Failed: true);
                 }
 
@@ -539,16 +577,16 @@ internal static class Program
                 return null;
             }
 
-            // GMT → 北京时间 UTC+8（解析失败保持原样，和 Python 版一致）
-            if (DateTimeOffset.TryParse(
-                    raw, CultureInfo.InvariantCulture, DateTimeStyles.None,
+            // GMT → 北京时间 UTC+8（解析失败交给重试，禁止写入原始异常值）
+            if (DateTimeOffset.TryParseExact(
+                    raw, "r", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal,
                     out var parsed))
             {
                 return parsed.ToOffset(TimeSpan.FromHours(8))
                              .ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
             }
 
-            return raw;
+            return null;
         }
 
         return null;
@@ -712,6 +750,13 @@ internal static class Program
             writer.WriteStartObject();
             writer.WriteNumber("hero_id", hero.HeroId);
             writer.WriteNumber("failed", hero.Failed);
+            if (hero.Failed > 0)
+            {
+                writer.WriteStartArray("failed_slots");
+                foreach (int sid in hero.FailedSlots) writer.WriteNumberValue(sid);
+                writer.WriteEndArray();
+                if (Volatile.Read(ref Forbidden) > 0) writer.WriteBoolean("restricted", true);
+            }
             writer.WriteStartArray("results");
             for (int i = 0; i < hero.Results.Count; i++)
             {

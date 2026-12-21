@@ -6,11 +6,12 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 # 共用常量与工具：Excel 路径 / 槽位范围 / 表头解析 / URL 拼装 / 官网英雄名
@@ -30,10 +31,10 @@ from common import (
 # 仅在「已命名皮肤的 Last-Modified 更新」时顺带刷新本地海报，
 # 没有 poster_save.py 时自动跳过，不影响 GitHub 仓库的独立运行。
 try:
-    from poster_save import HOK_POST_DIR as _HOK_POST_DIR, save_poster as _save_poster
+    from poster_save import HOK_POST_DIR as _HOK_POST_DIR, refresh_posters as _refresh_posters
 except ImportError:
     _HOK_POST_DIR = ""
-    _save_poster = None
+    _refresh_posters = None
 
 
 # ============================================================
@@ -67,8 +68,7 @@ CS_THREADS = 512
 # C# 引擎错误日志超过 1MB 自动轮转
 CS_LOG_MAX_BYTES = 1024 * 1024
 
-# 尾部自适应续探（与 C# 引擎保持一致，突破 SKIN_END=19 上限永不漏扫）
-TAIL_TRIGGER_MARGIN = 2
+# 尾部自适应续探（与 C# 引擎保持一致，连续四个确认空槽后停止）
 TAIL_STOP_MISSES = 4
 MAX_DYNAMIC_SKIN = 99
 
@@ -184,7 +184,22 @@ def _may_be_stale_cache(response):
 # 检查单个资源（Python 后备引擎）
 # ============================================================
 
-def check_skin(hero_id, skin_id):
+# 大范围故障时避免在一轮内重复请求整张表。
+MAX_RECHECK_SLOTS = 64
+MAX_MISSING_HEROES = 16
+FORBIDDEN_LIMIT = 5
+
+
+class ScanAudit:
+    def __init__(self, ends=None):
+        self.failed = set()
+        self.seen = set()
+        self.known = set()
+        self.ends = ends if ends is not None else {}
+        self.forbidden = 0
+
+
+def check_skin(hero_id, skin_id, *, fresh=False, audit=None):
 
     requests = _get_requests()
     url = skin_image_url(hero_id, skin_id)
@@ -198,6 +213,8 @@ def check_skin(hero_id, skin_id):
     while attempt <= RETRIES:
 
         _wait_throttle()
+        if audit and audit.forbidden >= FORBIDDEN_LIMIT:
+            break
 
         try:
 
@@ -211,8 +228,8 @@ def check_skin(hero_id, skin_id):
                 stream=True,
                 headers=req_headers,
                 params=(
-                    {"_": CACHE_BUSTER}
-                    if attempt > 1
+                    {"_": str(time.time_ns()) if fresh else CACHE_BUSTER}
+                    if fresh or attempt > 1
                     else None
                 ),
             )
@@ -227,7 +244,7 @@ def check_skin(hero_id, skin_id):
                     use_range = False
                     continue
 
-                if status == 429 or 500 <= status < 600:
+                if status in (408, 429) or 500 <= status < 600:
                     response.content
 
                     if attempt < RETRIES:
@@ -249,6 +266,11 @@ def check_skin(hero_id, skin_id):
                     }
 
                 if status not in (200, 206):
+                    if status != 404:
+                        if status == 403 and audit:
+                            with _throttle_lock:
+                                audit.forbidden += 1
+                        break
                     # 读掉 404 的小错误体，复用长连接
                     response.content
 
@@ -272,29 +294,18 @@ def check_skin(hero_id, skin_id):
 
                 last_modified = response.headers.get("Last-Modified", "")
 
-                if not last_modified:
-                    if attempt < RETRIES:
-                        time.sleep(
-                            RETRY_DELAY * attempt
-                            + random.uniform(0.1, 0.6)
-                        )
-                        attempt += 1
-                        continue
-
-                    return {
-                        "hero_id": hero_id,
-                        "skin_id": skin_id,
-                        "exists": False,
-                        "failed": True,
-                    }
-
                 try:
                     dt = parsedate_to_datetime(last_modified)
-                    # GMT/UTC → 北京时间 UTC+8
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
                     dt = dt.astimezone(timezone(timedelta(hours=8)))
                     last_modified = dt.strftime("%Y-%m-%d %H:%M:%S")
-                except Exception:
-                    pass
+                except (ValueError, TypeError, OverflowError):
+                    if attempt >= RETRIES:
+                        break
+                    time.sleep(RETRY_DELAY * attempt)
+                    attempt += 1
+                    continue
 
                 raw_etag = (response.headers.get("ETag") or "").strip()
                 if raw_etag.upper().startswith("W/"):
@@ -363,7 +374,11 @@ def scan_hero(hero_id):
 # Python 多线程全量扫描（后备引擎，同样采用 00 槽命中后全并行扇出）
 # ============================================================
 
-def scan_with_python(total_heroes):
+def scan_with_python(total_heroes, audit=None, hero_ids=None):
+    audit = audit or ScanAudit()
+
+    def probe(hid, sid):
+        return check_skin(hid, sid, audit=audit)
 
     all_results = {}
     total_failed = 0
@@ -371,8 +386,6 @@ def scan_with_python(total_heroes):
     skipped_heroes = 0
     completed = 0
     interrupted = False
-
-    remain_slots = list(range(SKIN_START + 1, SKIN_END + 1))
 
     # 每个命中 00 槽的英雄在并行槽位收齐前暂存结果
     hero_state = {}
@@ -406,13 +419,15 @@ def scan_with_python(total_heroes):
     def _maybe_extend_or_finish(hid, st, pending_map, exec_pool):
         # 尾部自适应续探：与 C# 引擎保持一致
         if not st.get("in_tail"):
+            end = audit.ends.get(hid, SKIN_END)
             max_found = max((r["skin_id"] for r in st["results"]), default=-1)
-            if max_found < SKIN_END - TAIL_TRIGGER_MARGIN or SKIN_END >= MAX_DYNAMIC_SKIN:
+            max_found = max(max_found, st.get("last_failed", -1))
+            if max_found < SKIN_START or end - max_found >= TAIL_STOP_MISSES or end >= MAX_DYNAMIC_SKIN:
                 _finish_hero(hid, st)
                 return
             st["in_tail"] = True
-            st["next_slot"] = SKIN_END + 1
-            st["consec_misses"] = SKIN_END - max_found
+            st["next_slot"] = end + 1
+            st["consec_misses"] = end - max_found
             st["fail_only_batches"] = 0
         else:
             batch_res = st.pop("tail_batch", {})
@@ -452,18 +467,18 @@ def scan_with_python(total_heroes):
         st["left"] = batch_size
         st["tail_batch"] = {}
         for sid in range(start_s, start_s + batch_size):
-            pending_map[exec_pool.submit(check_skin, hid, sid)] = (hid, "tail", sid)
+            pending_map[exec_pool.submit(probe, hid, sid)] = (hid, "tail", sid)
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=THREADS)
 
     try:
         # 第一波：并发探测所有英雄的 00 槽（活跃英雄号段优先派发，消除队尾并发饥饿）
         ordered_hero_ids = sorted(
-            range(HERO_START, HERO_END + 1),
+            hero_ids if hero_ids is not None else range(HERO_START, HERO_END + 1),
             key=lambda hid: (0 if is_priority_hero_band(hid) else 1, hid),
         )
         pending = {
-            executor.submit(check_skin, hero_id, SKIN_START): (hero_id, "first", SKIN_START)
+            executor.submit(probe, hero_id, SKIN_START): (hero_id, "first", SKIN_START)
             for hero_id in ordered_hero_ids
         }
 
@@ -479,33 +494,29 @@ def scan_with_python(total_heroes):
                 try:
                     res = fut.result()
                 except Exception:
-                    if phase == "first":
-                        scan_errors += 1
-                        completed += 1
-                        _report_progress()
-                    else:
-                        st = hero_state.get(hero_id)
-                        if st is not None:
-                            if phase == "tail":
-                                st["tail_batch"][sid] = {"hero_id": hero_id, "skin_id": sid, "exists": False, "failed": True}
-                            else:
-                                st["failed"] += 1
-                            st["left"] -= 1
-                            if st["left"] == 0:
-                                _maybe_extend_or_finish(hero_id, st, pending, executor)
-                    continue
+                    res = {"hero_id": hero_id, "skin_id": sid, "exists": False, "failed": True}
+                if res.get("failed"):
+                    audit.failed.add((hero_id, sid))
+                if phase == "first":
+                    audit.seen.add(hero_id)
 
                 if phase == "first":
-                    if not res["exists"] and not res.get("failed"):
+                    if not res["exists"] and not res.get("failed") and hero_id not in audit.known:
                         # 00 槽 404：空号直接跳过
                         skipped_heroes += 1
                         completed += 1
                         _report_progress()
                         continue
 
+                    if res.get("failed") and audit.forbidden:
+                        total_failed += 1
+                        completed += 1
+                        _report_progress()
+                        continue
                     results = [res] if res["exists"] else []
                     failed = 1 if res.get("failed") else 0
 
+                    remain_slots = range(SKIN_START + 1, audit.ends.get(hero_id, SKIN_END) + 1)
                     if not remain_slots:
                         st = {"results": results, "failed": failed, "left": 0}
                         hero_state[hero_id] = st
@@ -517,9 +528,10 @@ def scan_with_python(total_heroes):
                         "results": results,
                         "failed": failed,
                         "left": len(remain_slots),
+                        "last_failed": 0 if failed else -1,
                     }
                     for s in remain_slots:
-                        pending[executor.submit(check_skin, hero_id, s)] = (hero_id, "main", s)
+                        pending[executor.submit(probe, hero_id, s)] = (hero_id, "main", s)
                 elif phase == "main":
                     st = hero_state.get(hero_id)
                     if st is None:
@@ -528,6 +540,7 @@ def scan_with_python(total_heroes):
                         st["results"].append(res)
                     elif res.get("failed"):
                         st["failed"] += 1
+                        st["last_failed"] = max(st["last_failed"], sid)
                     st["left"] -= 1
 
                     if st["left"] == 0:
@@ -573,7 +586,7 @@ def scan_with_python(total_heroes):
 
 def fetch_official_hero_names():
 
-    return _common_fetch_hero_names(timeout=TIMEOUT, warn_on_error=True)
+    return _common_fetch_hero_names(timeout=5, warn_on_error=True)
 
 
 # ============================================================
@@ -609,7 +622,7 @@ def _local_poster_matches_etag(hero_id, skin_id, server_etag):
         return False
 
 
-def _quick_read_known_heroes(excel_path):
+def _quick_read_known_heroes(excel_path, ends=None):
     """
     用纯标准库 zipfile + XML 在 ~30ms 内抽出表内已有 00 槽的活跃英雄编号，
     供 hero_scan_cs 第 0 毫秒全扇出（零 openpyxl 启动开销）。
@@ -664,6 +677,7 @@ def _quick_read_known_heroes(excel_path):
                         break
                 return "".join(letters)
 
+            extra_cols = {}
             lm0_col = None
             row_idx = 0
             with zf.open(sheet_name) as shf:
@@ -675,15 +689,19 @@ def _quick_read_known_heroes(excel_path):
                         for c in elem:
                             if not (c.tag.endswith("}c") or c.tag == "c"):
                                 continue
-                            if _cell_val(c) == f"{SKIN_START:02d}-Last-Modified":
+                            label = _cell_val(c)
+                            if label == f"{SKIN_START:02d}-Last-Modified":
                                 lm0_col = _col_ref(c.attrib.get("r", ""))
-                                break
+                            elif label.endswith("-Last-Modified") and label[:2].isdigit():
+                                if int(label[:2]) > SKIN_END:
+                                    extra_cols[_col_ref(c.attrib.get("r", ""))] = int(label[:2])
                         elem.clear()
                         if not lm0_col:
                             return []
                         continue
 
                     hid_str = ""
+                    last_slot = SKIN_END
                     has_lm0 = False
                     for c in elem:
                         if not (c.tag.endswith("}c") or c.tag == "c"):
@@ -693,10 +711,14 @@ def _quick_read_known_heroes(excel_path):
                             hid_str = _cell_val(c)
                         elif col_letters == lm0_col:
                             has_lm0 = bool(_cell_val(c))
+                        elif col_letters in extra_cols and _cell_val(c):
+                            last_slot = max(last_slot, extra_cols[col_letters])
                     elem.clear()
                     if has_lm0 and hid_str:
                         try:
                             known.append(int(hid_str))
+                            if ends is not None and last_slot > SKIN_END:
+                                ends[int(hid_str)] = last_slot
                         except ValueError:
                             pass
     except Exception:
@@ -704,7 +726,7 @@ def _quick_read_known_heroes(excel_path):
     return sorted(set(known))
 
 
-def scan_with_cs(total_heroes, known_heroes=None):
+def scan_with_cs(total_heroes, known_heroes=None, audit=None):
 
     """
     调用同目录的 hero_scan_cs.exe 扫描。
@@ -721,6 +743,7 @@ def scan_with_cs(total_heroes, known_heroes=None):
     interrupted = False
     last_print_ts = 0.0
 
+    audit = audit or ScanAudit()
     stderr_path = os.path.join(APP_DIR, "hero_scan_cs_error.log")
     _rotate_log_if_needed(stderr_path)
 
@@ -734,6 +757,8 @@ def scan_with_cs(total_heroes, known_heroes=None):
             str(SKIN_START),
             str(SKIN_END),
         ]
+        if audit.ends:
+            cmd.append("--ends=" + ",".join(f"{h}:{sid}" for h, sid in audit.ends.items()))
         if known_heroes:
             cmd.append("--known=" + ",".join(str(h) for h in known_heroes))
 
@@ -767,21 +792,32 @@ def scan_with_cs(total_heroes, known_heroes=None):
                     scan_errors += 1
                     continue
 
-                if "hero_id" not in record:
+                try:
+                    hero_id = record["hero_id"]
+                    if (type(hero_id) is not int or not HERO_START <= hero_id <= HERO_END
+                            or hero_id in audit.seen):
+                        raise ValueError("英雄编号异常或重复")
+                    failed = record["failed"]
+                    failed_ids = record.get("failed_slots", [])
+                    results = [
+                        {"skin_id": item["skin_id"], "last_modified": item["lm"],
+                         "etag": item.get("etag") or "", "exists": True}
+                        for item in record["results"]
+                    ]
+                    ids = failed_ids + [r["skin_id"] for r in results]
+                    if (type(failed) is not int or failed < 0
+                            or (failed_ids and len(failed_ids) != failed)
+                            or any(type(i) is not int or not SKIN_START <= i <= MAX_DYNAMIC_SKIN for i in ids)
+                            or len(set(ids)) != len(ids)
+                            or any(not isinstance(r["etag"], str) for r in results)):
+                        raise ValueError("槽位结果异常")
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    scan_errors += 1
                     continue
-
-                hero_id = record["hero_id"]
-                failed = record.get("failed", 0)
-
-                results = [
-                    {
-                        "skin_id": item["skin_id"],
-                        "last_modified": item["lm"],
-                        "etag": item.get("etag", ""),
-                        "exists": True,
-                    }
-                    for item in record.get("results", [])
-                ]
+                audit.seen.add(hero_id)
+                audit.failed.update((hero_id, sid) for sid in failed_ids)
+                if record.get("restricted"):
+                    audit.forbidden = FORBIDDEN_LIMIT
 
                 completed += 1
                 total_failed += failed
@@ -887,6 +923,181 @@ def _load_or_create_excel():
 # 主程序
 # ============================================================
 
+def _valid_time(value):
+    if not isinstance(value, str) or len(value) != 19:
+        return False
+    try:
+        return datetime.fromisoformat(value).strftime("%Y-%m-%d %H:%M:%S") == value
+    except ValueError:
+        return False
+
+
+def _review_results(results, audit, ws, rows, time_cols, interrupted):
+    """只复核失败、时间异常和已登记但本次缺失的槽。绝不因缺失清除已有格子。"""
+    previous = {}
+    for hid, row in rows.items():
+        if hid not in audit.seen:
+            continue
+        for sid, col in time_cols.items():
+            value = ws.cell(row=row, column=col).value
+            if value:
+                previous[hid, sid] = str(value).strip()
+
+    def valid(key, item):
+        new = item.get("last_modified")
+        old = previous.get(key)
+        return _valid_time(new) and not (old and new < old and _valid_time(old))
+
+    accepted = {}
+    for hid, items in results.items():
+        for item in items:
+            key = (hid, item["skin_id"])
+            if valid(key, item):
+                accepted[key] = item
+            else:
+                audit.failed.add(key)
+
+    pending = (previous.keys() - accepted.keys()) | audit.failed
+    if pending and not interrupted and not audit.forbidden and len(pending) <= MAX_RECHECK_SLOTS:
+        print(f"正在单独复核 {len(pending)} 个异常或缺失格子……")
+
+        def verify(key):
+            try:
+                return check_skin(*key, fresh=True, audit=audit)
+            except Exception:
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            keys = sorted(pending)
+            for key, item in zip(keys, pool.map(verify, keys)):
+                if not item or item.get("failed"):
+                    continue
+                if item["exists"]:
+                    if not valid(key, item):
+                        continue
+                    accepted[key] = item
+                elif key in previous:
+                    continue
+                pending.discard(key)
+
+    # 未确认新英雄的 00 槽前，不写入无法在工作台展示的孤立记录。
+    results.clear()
+    for (hid, sid), item in sorted(accepted.items()):
+        if sid != SKIN_START and (hid, SKIN_START) not in previous and (hid, SKIN_START) not in accepted:
+            pending.add((hid, SKIN_START))
+            continue
+        results.setdefault(hid, []).append(item)
+
+    if audit.forbidden:
+        print("出现 HTTP 403 访问受限，暂停补扫，请稍后再试。")
+    if len(pending) > MAX_RECHECK_SLOTS:
+        print("疑似大范围网络异常，本轮暂停补扫。")
+    if pending:
+        sample = "、".join(f"{hid:03d}/{sid:02d}" for hid, sid in sorted(pending)[:12])
+        print(f"待核验 {len(pending)} 格（缺失、请求失败或时间异常），原值已保留：{sample}")
+    return len(pending)
+
+
+# 缓存只用于减少本地读表，网络仍然逐轮扫描全量编号和所有候选槽。
+_CACHE_VERSION = 1
+
+
+def _snapshot_path():
+    return os.path.join(APP_DIR, "__pycache__", "hero_scan_snapshot.json")
+
+
+def _workbook_hash():
+    try:
+        with open(EXCEL_FILE, "rb") as stream:
+            return hashlib.sha256(stream.read()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _scan_signature(results):
+    # 带上 ETag，指纹变化也要回到完整核验路径。
+    records = sorted((hid, r["skin_id"], r["last_modified"], r.get("etag") or "")
+                     for hid, items in results.items() for r in items)
+    return hashlib.sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
+
+
+def _cache_key():
+    return [_CACHE_VERSION, HERO_START, HERO_END, SKIN_START, SKIN_END,
+            MAX_DYNAMIC_SKIN, TAIL_STOP_MISSES]
+
+
+def _read_snapshot(workbook_hash):
+    if not workbook_hash:
+        return None
+    try:
+        with open(_snapshot_path(), encoding="utf-8") as stream:
+            envelope = json.load(stream)
+        payload = envelope["data"]
+        if hashlib.sha256(payload.encode()).hexdigest() != envelope["checksum"]:
+            return None
+        data = json.loads(payload)
+        if data["key"] != _cache_key() or data["workbook"] != workbook_hash:
+            return None
+        maxima = {int(hid): sid for hid, sid in data["heroes"].items()}
+        if (not maxima or not isinstance(data["scan"], str)
+                or not all(HERO_START <= hid <= HERO_END and type(sid) is int
+                           and SKIN_START <= sid <= MAX_DYNAMIC_SKIN for hid, sid in maxima.items())):
+            return None
+        return maxima, data["scan"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def _remember_scan(workbook_hash, results, rows, ws, time_cols):
+    # 仅缓存已完整对账、英雄名已填妥的工作簿。保留每位英雄自己的探测上限。
+    if not workbook_hash or not results:
+        return
+    maxima = {}
+    for hid, items in results.items():
+        row = rows.get(hid)
+        if not row or not str(ws.cell(row, 2).value or "").strip():
+            return
+        slots = {r["skin_id"]: r["last_modified"] for r in items}
+        if SKIN_START not in slots or any(sid not in time_cols or ws.cell(row, time_cols[sid]).value != lm
+                                          for sid, lm in slots.items()):
+            return
+        maxima[hid] = max(slots)
+    payload = json.dumps({"key": _cache_key(), "workbook": workbook_hash, "heroes": maxima,
+                          "scan": _scan_signature(results)}, separators=(",", ":"))
+    path = _snapshot_path()
+    temp_path = None
+    try:
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False, encoding="utf-8") as f:
+            temp_path = f.name
+            json.dump({"data": payload, "checksum": hashlib.sha256(payload.encode()).hexdigest()}, f)
+        os.replace(temp_path, path)
+    except OSError:
+        # 缓存不可写时，下次仍可按普通方式扫描。
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _refresh_local_posters(updates, defer=False):
+    if _refresh_posters is None:
+        return 0
+    count = _refresh_posters(updates, defer=defer)
+    if count:
+        print(f"有 {count} 张海报待刷新，下次扫描或打开对应预览时重试。")
+    return count
+
+
+def _print_stats(skipped, new_heroes=0, auto_named=0, new_records=0, updated_records=0):
+    print("=" * 70)
+    print(f"更新完成！新增英雄 {new_heroes} · 自动填充英雄名 {auto_named} · 跳过空号英雄 {skipped}")
+    print(f"新增 Last-Modified {new_records} · 更新 Last-Modified {updated_records}")
+    print("=" * 70)
+
+
 def main():
 
     print("=" * 70)
@@ -896,19 +1107,11 @@ def main():
     total_heroes = HERO_END - HERO_START + 1
 
     # ========================================================
-    # 官网英雄名 + Excel 载入全部放到后台并行，
-    # 扫描引擎第一时间拉起，消除 ~0.9s 串行启动开销
+    # 读表与扫描并行。只有需要填名时才访问官网，常规扫描无需等待英雄列表。
     # ========================================================
 
-    official_names_holder = {}
-    official_thread = threading.Thread(
-        target=lambda: official_names_holder.update(
-            fetch_official_hero_names()
-        ),
-        daemon=True,
-    )
-    official_thread.start()
-
+    initial_hash = _workbook_hash()
+    snapshot = _read_snapshot(initial_hash)
     excel_holder = {}
 
     def _excel_loader():
@@ -921,7 +1124,8 @@ def main():
         target=_excel_loader,
         daemon=True,
     )
-    excel_thread.start()
+    if snapshot is None:
+        excel_thread.start()
 
     # ========================================================
     # 引擎选择：有 hero_scan_cs.exe 就用 C#，
@@ -930,7 +1134,14 @@ def main():
 
     use_cs = os.path.exists(CS_EXE)
     cs_abnormal = False
-    known_heroes = _quick_read_known_heroes(EXCEL_FILE) if use_cs else []
+    audit = ScanAudit()
+    if snapshot is None:
+        known_heroes = _quick_read_known_heroes(EXCEL_FILE, audit.ends)
+    else:
+        maxima, cached_signature = snapshot
+        known_heroes = sorted(maxima)
+        audit.ends = {hid: end for hid, end in maxima.items() if end > SKIN_END}
+    audit.known.update(known_heroes)
 
     print(
         f"扫描范围：{HERO_START:03d}~{HERO_END:03d} 号、"
@@ -960,7 +1171,7 @@ def main():
                 interrupted,
                 completed,
                 cs_rc,
-            ) = scan_with_cs(total_heroes, known_heroes=known_heroes)
+            ) = scan_with_cs(total_heroes, known_heroes=known_heroes, audit=audit)
 
             if cs_rc not in (0, None) and not interrupted:
                 if completed == 0:
@@ -974,6 +1185,8 @@ def main():
             print("C# 引擎启动失败，改用 Python 多线程方案。")
 
     if not use_cs:
+        audit = ScanAudit(audit.ends)
+        audit.known.update(known_heroes)
         (
             all_results,
             total_failed,
@@ -981,14 +1194,32 @@ def main():
             skipped_heroes,
             interrupted,
             completed,
-        ) = scan_with_python(total_heroes)
+        ) = scan_with_python(total_heroes, audit)
 
     # 这个换行不能删：进度行用 \r 刷新、末尾没有换行，
     # 少了它下一段文字会和进度文本粘成一行、被当成进度吞掉
     print()
 
-    # 等 Excel 加载完成（绝大多数情况下扫描结束时早已载好）
-    excel_thread.join()
+    complete = (not (total_failed or scan_errors or interrupted or cs_abnormal
+                     or audit.failed or audit.forbidden)
+                and completed == total_heroes
+                and audit.seen == set(range(HERO_START, HERO_END + 1)))
+    if snapshot is not None:
+        if (complete and _scan_signature(all_results) == cached_signature
+                and _workbook_hash() == initial_hash):
+            print("全量扫描与本地记录一致，数据无变化，跳过写入 Excel。")
+            poster_failures = _refresh_local_posters({})
+            _print_stats(skipped_heroes)
+            if poster_failures:
+                sys.exit(2)
+            return
+        _excel_loader()
+    else:
+        excel_thread.join()
+
+    if _workbook_hash() != initial_hash:
+        print("扫描期间 Excel 已在其他窗口修改，已保留最新文件，请重新扫描。")
+        sys.exit(1)
 
     if "error" in excel_holder:
         raise excel_holder["error"]
@@ -1012,13 +1243,38 @@ def main():
     else:
         print("没有找到 Excel，正在创建新的文件……")
 
+    missing = set(range(HERO_START, HERO_END + 1)) - audit.seen
+    bad_count = completed != len(audit.seen)
+    if missing and len(missing) <= MAX_MISSING_HEROES and not interrupted and not audit.forbidden:
+        print(f"正在补扫缺少结果的 {len(missing)} 个英雄编号……")
+        extra, failures, errors, skipped, stopped, _ = scan_with_python(
+            len(missing), audit, sorted(missing)
+        )
+        print()
+        all_results.update(extra)
+        total_failed += failures
+        scan_errors += errors
+        skipped_heroes += skipped
+        interrupted = stopped
+        missing -= audit.seen
+    if missing or bad_count:
+        scan_errors += len(missing) or 1
+        print(f"初次扫描仅返回 {completed}/{total_heroes} 个编号，仍缺 {len(missing)} 个："
+              + "、".join(f"{h:03d}" for h in sorted(missing)[:12]))
+    unlocated = max(0, total_failed - len(audit.failed))
+    total_failed = unlocated + _review_results(
+        all_results, audit, ws, hero_rows, last_modified_columns, interrupted
+    )
+    if not total_failed and not scan_errors and not interrupted:
+        skipped_heroes = len(audit.seen - all_results.keys())
     if interrupted:
         print(
             f"已手动中断：本次只扫完 {completed}/{total_heroes} 个英雄，"
             "已扫完的部分会照常保存，建议之后完整重跑一次。"
         )
     else:
-        print("扫描完成，开始更新 Excel……")
+        print("扫描存在未确认项，仅保存有效结果。" if total_failed or scan_errors or cs_abnormal
+              else "扫描完成，开始更新 Excel……")
 
     # ========================================================
     # 更新 Excel
@@ -1061,6 +1317,7 @@ def main():
     # 记录变更明细，汇总输出并用于同步已更新的本地海报
     added_items = []
     updated_items = []
+    poster_updates = {}
     counted_new_heroes = set()
 
     for hero_id in sorted(all_results):
@@ -1153,6 +1410,8 @@ def main():
                             counted_new_heroes.add(hero_id)
                         added_items.append((hero_id, row, skin_id, new_time_str, dup_sids))
                     else:
+                        if not same_content:
+                            poster_updates[hero_id, skin_id] = server_etag
                         updated_records += 1
                         updated_items.append((
                             hero_id,
@@ -1174,41 +1433,18 @@ def main():
 
     auto_named = 0
 
-    official_thread.join(timeout=5)
-
-    if official_thread.is_alive():
-        print("官网英雄名拉取超时，本次跳过自动填充。")
-        official_names = {}
-    else:
-        official_names = dict(official_names_holder)
-
-    first_time_col = (
-        last_modified_columns.get(SKIN_START)
-        if official_names
-        else None
-    )
-
-    if official_names and first_time_col is not None:
-
-        for row in range(2, ws.max_row + 1):
-            hero_id = ws.cell(row=row, column=1).value
-            if hero_id is None:
-                continue
-
-            try:
-                hero_id = int(hero_id)
-            except (TypeError, ValueError):
-                continue
-
-            if not ws.cell(row=row, column=first_time_col).value:
-                continue
-
-            name_cell = ws.cell(row=row, column=2)
-            if name_cell.value is not None and str(name_cell.value).strip() != "":
-                continue
-
-            official_name = official_names.get(hero_id)
+    first_time_col = last_modified_columns.get(SKIN_START)
+    missing_names = [
+        (hid, row) for hid, row in hero_rows.items()
+        if first_time_col is not None and ws.cell(row, first_time_col).value
+        and not str(ws.cell(row, 2).value or "").strip()
+    ]
+    if missing_names and not interrupted:
+        official_names = fetch_official_hero_names()
+        for hid, row in missing_names:
+            official_name = official_names.get(hid)
             if official_name:
+                name_cell = ws.cell(row, 2)
                 name_cell.value = official_name
                 name_cell.fill = cell_fill
                 auto_named += 1
@@ -1226,6 +1462,7 @@ def main():
         or added_slot_cols
     )
 
+    final_hash = initial_hash
     if has_changes or not excel_existed:
 
         header_fill = PatternFill(fill_type="solid", fgColor="D9EAF7")
@@ -1259,9 +1496,14 @@ def main():
             pass
 
         # 原子写入：先落临时文件再替换，避免写入中途被杀掉损坏原表
-        tmp_file = EXCEL_FILE + ".tmp"
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(EXCEL_FILE), delete=False) as temp:
+            tmp_file = temp.name
         try:
             wb.save(tmp_file)
+            with open(tmp_file, "rb") as saved:
+                final_hash = hashlib.sha256(saved.read()).hexdigest()
+            if _workbook_hash() != initial_hash:
+                raise RuntimeError("扫描期间 Excel 已变化，已保留最新文件，请重新扫描。")
             os.replace(tmp_file, EXCEL_FILE)
         except Exception:
             try:
@@ -1271,7 +1513,10 @@ def main():
                 pass
             raise
     else:
-        print("数据无变化，跳过写入 Excel。")
+        if total_failed or scan_errors or cs_abnormal or interrupted:
+            print("未发现可写入的变更，保留原表。")
+        else:
+            print("数据无变化，跳过写入 Excel。")
 
     # ========================================================
     # 变更明细 & 已命名皮肤海报更新同步
@@ -1311,48 +1556,30 @@ def main():
             else:
                 tag = ""
             print(f"  [更新] {_hero_label(hid, r)} · {sid:02d}槽{tag}：{old_lm} → {new_lm}{dup_note}")
-            # 仅当原画实际变更时才重下本机海报缓存
-            if _save_poster is not None and not same_content:
-                _save_poster(skin_image_url(hid, sid))
 
-    # ========================================================
-    # 统计
-    # ========================================================
+    poster_failures = _refresh_local_posters(poster_updates, defer=bool(interrupted or audit.forbidden))
+    _print_stats(skipped_heroes, new_heroes, auto_named, new_records, updated_records)
 
-    print("=" * 70)
-
-    print(
-        f"更新完成！新增英雄 {new_heroes} · "
-        f"自动填充英雄名 {auto_named} · "
-        f"跳过空号英雄 {skipped_heroes}"
-    )
-
-    print(
-        f"新增 Last-Modified {new_records} · "
-        f"更新 Last-Modified {updated_records}"
-    )
-
-    print("=" * 70)
-
-    if max_found_skin > SKIN_END:
+    if max_found_skin > SKIN_END and added_slot_cols:
         print(
             f"动态扩展：已自动续探至 {max_found_skin:02d} 槽并补充表头列。"
         )
 
-    has_errors = bool(total_failed or scan_errors or cs_abnormal)
+    has_errors = bool(total_failed or scan_errors or cs_abnormal or interrupted)
+    if (complete and not has_errors and not poster_failures
+            and final_hash == _workbook_hash()):
+        _remember_scan(final_hash, all_results, hero_rows, ws, last_modified_columns)
+
 
     if total_failed or scan_errors:
         print(
-            f"注意：{total_failed} 个请求、"
-            f"{scan_errors} 个英雄任务失败，"
-            "这些格子本次没有扫到，建议再完整跑一次补齐。"
+            f"注意：{total_failed} 个格子未确认，{scan_errors} 项编号或输出异常，建议稍后重试。"
         )
 
     print(
         f"Excel：{EXCEL_FILE}"
         "（已有皮肤名不会被修改；"
-        "已有 Last-Modified 以服务器最新值为准，"
-        "有更新会自动刷新时间、清空对应皮肤品质并高亮，供重新确认品质）"
+        "时间异常保留原值；确认同图仅刷新时间，其他更新清空品质并高亮）"
     )
 
     try:
@@ -1362,6 +1589,8 @@ def main():
 
     if has_errors:
         sys.exit(1)
+    if poster_failures:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
