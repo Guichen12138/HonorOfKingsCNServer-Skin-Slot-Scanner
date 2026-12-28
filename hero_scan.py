@@ -127,29 +127,36 @@ def get_session():
 # ============================================================
 
 _throttle_lock = threading.Lock()
-_throttle_until = 0.0
+MAX_COOLDOWN = 30.0
 
 
-def _note_429():
-
-    global _throttle_until
-
-    with _throttle_lock:
-        _throttle_until = max(
-            _throttle_until,
-            time.monotonic() + 1.0,
+def _note_429(audit, header, final):
+    # Retry-After 可能是秒数，也可能是 HTTP 日期。并发响应的重叠时间只计算一次。
+    value = (header or "").strip()
+    try:
+        delay = int(value) if value.isascii() and value.isdecimal() else (
+            parsedate_to_datetime(value).timestamp() - time.time()
         )
+    except (ValueError, TypeError, OverflowError, OSError):
+        delay = 1
+    with _throttle_lock:
+        now = time.monotonic()
+        extra = max(1, delay) - max(0, audit.throttle_until - now)
+        if final or audit.cooldown_used + extra > MAX_COOLDOWN:
+            audit.rate_limited = True
+        elif extra > 0:
+            audit.cooldown_used += extra
+            audit.throttle_until = now + max(1, delay)
 
 
-def _wait_throttle():
-
+def _wait_throttle(audit):
     while True:
         with _throttle_lock:
-            wait = _throttle_until - time.monotonic()
-
+            if audit.rate_limited or audit.forbidden >= FORBIDDEN_LIMIT:
+                return False
+            wait = audit.throttle_until - time.monotonic()
         if wait <= 0:
-            return
-
+            return True
         time.sleep(min(wait, 0.5))
 
 
@@ -197,10 +204,18 @@ class ScanAudit:
         self.known = set()
         self.ends = ends if ends is not None else {}
         self.forbidden = 0
+        self.rate_limited = False
+        self.throttle_until = self.cooldown_used = 0.0
+        self.tail_next = {}
+
+    @property
+    def restricted(self):
+        return self.rate_limited or self.forbidden > 0
 
 
 def check_skin(hero_id, skin_id, *, fresh=False, audit=None):
 
+    audit = audit or ScanAudit()
     requests = _get_requests()
     url = skin_image_url(hero_id, skin_id)
     use_range = True
@@ -212,8 +227,7 @@ def check_skin(hero_id, skin_id, *, fresh=False, audit=None):
     attempt = 1
     while attempt <= RETRIES:
 
-        _wait_throttle()
-        if audit and audit.forbidden >= FORBIDDEN_LIMIT:
+        if not _wait_throttle(audit):
             break
 
         try:
@@ -245,12 +259,13 @@ def check_skin(hero_id, skin_id, *, fresh=False, audit=None):
                     continue
 
                 if status in (408, 429) or 500 <= status < 600:
+                    if status == 429:
+                        _note_429(audit, response.headers.get("Retry-After"), attempt == RETRIES)
+                        if audit.rate_limited:
+                            break
                     response.content
 
                     if attempt < RETRIES:
-                        if status == 429:
-                            _note_429()
-
                         time.sleep(
                             RETRY_DELAY * attempt
                             + random.uniform(0.1, 0.6)
@@ -267,7 +282,7 @@ def check_skin(hero_id, skin_id, *, fresh=False, audit=None):
 
                 if status not in (200, 206):
                     if status != 404:
-                        if status == 403 and audit:
+                        if status == 403:
                             with _throttle_lock:
                                 audit.forbidden += 1
                         break
@@ -351,7 +366,8 @@ def scan_hero(hero_id):
     results = []
     failed = 0
 
-    first = check_skin(hero_id, SKIN_START)
+    audit = ScanAudit()
+    first = check_skin(hero_id, SKIN_START, audit=audit)
 
     if first["exists"]:
         results.append(first)
@@ -361,7 +377,7 @@ def scan_hero(hero_id):
         return hero_id, results, failed
 
     for skin_id in range(SKIN_START + 1, SKIN_END + 1):
-        result = check_skin(hero_id, skin_id)
+        result = check_skin(hero_id, skin_id, audit=audit)
         if result["exists"]:
             results.append(result)
         elif result.get("failed"):
@@ -417,6 +433,9 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
         _report_progress()
 
     def _maybe_extend_or_finish(hid, st, pending_map, exec_pool):
+        if audit.rate_limited and not st.get("in_tail"):
+            _finish_hero(hid, st)
+            return
         # 尾部自适应续探：与 C# 引擎保持一致
         if not st.get("in_tail"):
             end = audit.ends.get(hid, SKIN_END)
@@ -451,10 +470,12 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
             elif batch_failed:
                 st["fail_only_batches"] += 1
                 if st["fail_only_batches"] >= 2:
+                    if st["next_slot"] <= MAX_DYNAMIC_SKIN:
+                        audit.tail_next[hid] = st["next_slot"]
                     _finish_hero(hid, st)
                     return
 
-        if st["next_slot"] > MAX_DYNAMIC_SKIN or st["consec_misses"] >= TAIL_STOP_MISSES:
+        if audit.rate_limited or st["next_slot"] > MAX_DYNAMIC_SKIN or st["consec_misses"] >= TAIL_STOP_MISSES:
             _finish_hero(hid, st)
             return
 
@@ -508,7 +529,7 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
                         _report_progress()
                         continue
 
-                    if res.get("failed") and audit.forbidden:
+                    if res.get("failed") and audit.restricted:
                         total_failed += 1
                         completed += 1
                         _report_progress()
@@ -622,6 +643,20 @@ def _local_poster_matches_etag(hero_id, skin_id, server_etag):
         return False
 
 
+def _index_sheet(zf, sheet_name):
+    """仅供快速索引。原始工作簿仍由 openpyxl 完整读取并保留所有空格和样式。"""
+    # 常用表中有数万条仅含样式、没有值的自闭合单元格。在内存副本中过滤
+    # openpyxl 的这一种确切写法。大表保持流式解析，其他写法交给 XML 解析器。
+    if zf.getinfo(sheet_name).file_size > 8 * 1024 * 1024:
+        return zf.open(sheet_name)
+    import io
+    import re
+    data = zf.read(sheet_name)
+    if b"<![CDATA[" not in data:
+        data = re.sub(rb'<c r="[A-Z]+[0-9]+" s="[0-9]+" t="n"/>', b"", data)
+    return io.BytesIO(data)
+
+
 def _quick_read_known_heroes(excel_path, ends=None):
     """
     用纯标准库 zipfile + XML 在 ~30ms 内抽出表内已有 00 槽的活跃英雄编号，
@@ -680,7 +715,7 @@ def _quick_read_known_heroes(excel_path, ends=None):
             extra_cols = {}
             lm0_col = None
             row_idx = 0
-            with zf.open(sheet_name) as shf:
+            with _index_sheet(zf, sheet_name) as shf:
                 for _, elem in ET.iterparse(shf, events=("end",)):
                     if not (elem.tag.endswith("}row") or elem.tag == "row"):
                         continue
@@ -711,6 +746,8 @@ def _quick_read_known_heroes(excel_path, ends=None):
                             hid_str = _cell_val(c)
                         elif col_letters == lm0_col:
                             has_lm0 = bool(_cell_val(c))
+                            if hid_str and (not has_lm0 or not extra_cols):
+                                break
                         elif col_letters in extra_cols and _cell_val(c):
                             last_slot = max(last_slot, extra_cols[col_letters])
                     elem.clear()
@@ -799,6 +836,7 @@ def scan_with_cs(total_heroes, known_heroes=None, audit=None):
                         raise ValueError("英雄编号异常或重复")
                     failed = record["failed"]
                     failed_ids = record.get("failed_slots", [])
+                    tail_next = record.get("tail_next")
                     results = [
                         {"skin_id": item["skin_id"], "last_modified": item["lm"],
                          "etag": item.get("etag") or "", "exists": True}
@@ -808,6 +846,8 @@ def scan_with_cs(total_heroes, known_heroes=None, audit=None):
                     if (type(failed) is not int or failed < 0
                             or (failed_ids and len(failed_ids) != failed)
                             or any(type(i) is not int or not SKIN_START <= i <= MAX_DYNAMIC_SKIN for i in ids)
+                            or (tail_next is not None and (type(tail_next) is not int or not failed_ids
+                                or not max(SKIN_END, *ids) < tail_next <= MAX_DYNAMIC_SKIN))
                             or len(set(ids)) != len(ids)
                             or any(not isinstance(r["etag"], str) for r in results)):
                         raise ValueError("槽位结果异常")
@@ -818,6 +858,10 @@ def scan_with_cs(total_heroes, known_heroes=None, audit=None):
                 audit.failed.update((hero_id, sid) for sid in failed_ids)
                 if record.get("restricted"):
                     audit.forbidden = FORBIDDEN_LIMIT
+                if record.get("rate_limited"):
+                    audit.rate_limited = True
+                if tail_next is not None:
+                    audit.tail_next[hero_id] = tail_next
 
                 completed += 1
                 total_failed += failed
@@ -958,7 +1002,7 @@ def _review_results(results, audit, ws, rows, time_cols, interrupted):
                 audit.failed.add(key)
 
     pending = (previous.keys() - accepted.keys()) | audit.failed
-    if pending and not interrupted and not audit.forbidden and len(pending) <= MAX_RECHECK_SLOTS:
+    if pending and not interrupted and not audit.restricted and len(pending) <= MAX_RECHECK_SLOTS:
         print(f"正在单独复核 {len(pending)} 个异常或缺失格子……")
 
         def verify(key):
@@ -980,6 +1024,24 @@ def _review_results(results, audit, ws, rows, time_cols, interrupted):
                     continue
                 pending.discard(key)
 
+        # 若尾部连续两批请求失败，主扫描会提前返回。复核中找回新皮肤后，
+        # 从当时的断点续探，不能把尚未请求的槽位当作连续 404。
+        for hid, start in audit.tail_next.items():
+            if audit.restricted or any(h == hid for h, _ in pending):
+                continue
+            last = max((sid for h, sid in accepted if h == hid), default=-1)
+            for sid in range(start, MAX_DYNAMIC_SKIN + 1):
+                if sid - last > TAIL_STOP_MISSES:
+                    break
+                key = (hid, sid)
+                item = verify(key)
+                if not item or item.get("failed") or (item["exists"] and not valid(key, item)):
+                    pending.add(key)
+                    break
+                if item["exists"]:
+                    accepted[key] = item
+                    last = sid
+
     # 未确认新英雄的 00 槽前，不写入无法在工作台展示的孤立记录。
     results.clear()
     for (hid, sid), item in sorted(accepted.items()):
@@ -988,6 +1050,8 @@ def _review_results(results, audit, ws, rows, time_cols, interrupted):
             continue
         results.setdefault(hid, []).append(item)
 
+    if audit.rate_limited:
+        print("出现 HTTP 429 限流，已暂停补扫和海报下载，请稍后再试。")
     if audit.forbidden:
         print("出现 HTTP 403 访问受限，暂停补扫，请稍后再试。")
     if len(pending) > MAX_RECHECK_SLOTS:
@@ -1140,7 +1204,12 @@ def main():
     else:
         maxima, cached_signature = snapshot
         known_heroes = sorted(maxima)
-        audit.ends = {hid: end for hid, end in maxima.items() if end > SKIN_END}
+        # 上轮已知的末槽后仍须核实 4 个空格。把必查的尾部并入首批，
+        # 减少等待 00~19 整批完成后再单独请求的轮次。命中新图仍照常续探。
+        audit.ends = {
+            hid: min(MAX_DYNAMIC_SKIN, end + TAIL_STOP_MISSES)
+            for hid, end in maxima.items() if end + TAIL_STOP_MISSES > SKIN_END
+        }
     audit.known.update(known_heroes)
 
     print(
@@ -1201,7 +1270,7 @@ def main():
     print()
 
     complete = (not (total_failed or scan_errors or interrupted or cs_abnormal
-                     or audit.failed or audit.forbidden)
+                     or audit.failed or audit.restricted)
                 and completed == total_heroes
                 and audit.seen == set(range(HERO_START, HERO_END + 1)))
     if snapshot is not None:
@@ -1245,7 +1314,7 @@ def main():
 
     missing = set(range(HERO_START, HERO_END + 1)) - audit.seen
     bad_count = completed != len(audit.seen)
-    if missing and len(missing) <= MAX_MISSING_HEROES and not interrupted and not audit.forbidden:
+    if missing and len(missing) <= MAX_MISSING_HEROES and not interrupted and not audit.restricted:
         print(f"正在补扫缺少结果的 {len(missing)} 个英雄编号……")
         extra, failures, errors, skipped, stopped, _ = scan_with_python(
             len(missing), audit, sorted(missing)
@@ -1439,7 +1508,7 @@ def main():
         if first_time_col is not None and ws.cell(row, first_time_col).value
         and not str(ws.cell(row, 2).value or "").strip()
     ]
-    if missing_names and not interrupted:
+    if missing_names and not interrupted and not audit.restricted:
         official_names = fetch_official_hero_names()
         for hid, row in missing_names:
             official_name = official_names.get(hid)
@@ -1557,7 +1626,7 @@ def main():
                 tag = ""
             print(f"  [更新] {_hero_label(hid, r)} · {sid:02d}槽{tag}：{old_lm} → {new_lm}{dup_note}")
 
-    poster_failures = _refresh_local_posters(poster_updates, defer=bool(interrupted or audit.forbidden))
+    poster_failures = _refresh_local_posters(poster_updates, defer=bool(interrupted or audit.restricted))
     _print_stats(skipped_heroes, new_heroes, auto_named, new_records, updated_records)
 
     if max_found_skin > SKIN_END and added_slot_cols:
@@ -1565,7 +1634,7 @@ def main():
             f"动态扩展：已自动续探至 {max_found_skin:02d} 槽并补充表头列。"
         )
 
-    has_errors = bool(total_failed or scan_errors or cs_abnormal or interrupted)
+    has_errors = bool(total_failed or scan_errors or cs_abnormal or interrupted or audit.restricted)
     if (complete and not has_errors and not poster_failures
             and final_hash == _workbook_hash()):
         _remember_scan(final_hash, all_results, hero_rows, ws, last_modified_columns)

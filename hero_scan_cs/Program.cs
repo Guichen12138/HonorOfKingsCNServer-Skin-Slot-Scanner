@@ -42,7 +42,9 @@ internal static class Program
     const int RETRIES = 3;          // 单地址失败后的重试次数
     const double RETRY_DELAY = 0.5; // 每次重试前的等待秒数（按次数递增）
     const int TIMEOUT_MS = 10_000;  // 请求超时
-    const int THROTTLE_MS = 1_000;  // 429 全局冷却窗口
+    const int THROTTLE_MS = 1_000;  // 429 最小冷却
+    const int MAX_COOLDOWN_MS = 30_000;  // 超过本轮等待预算则停止，不能提前重发
+    const int PRESSURE_THRESHOLD = 16;
     const int TAIL_STOP_MISSES = 4;    // 连续 4 个槽位 404 即停（覆盖已知 3 槽空洞）
     const int MAX_DYNAMIC_SKIN = 99;   // 30{hero:D3}{skin:D2}.jpg 最大支持 99 槽
 
@@ -64,7 +66,12 @@ internal static class Program
 
     // 429 全局冷却：任何任务撞到 429 就推后一个窗口，
     // 所有请求发出前先看一眼（对应 hero_scan.py 的 _note_429/_wait_throttle）
-    static long _throttleUntilMs;
+    static long _throttleUntilMs, _cooldownBudgetUsed;
+    static volatile bool _stopForLimit;
+    static int _limit, _retire, _pressureCount;
+    static long _pressureWindowStart;
+    static long StatRefused, StatTimeout, StatNetwork, Stat429, StatTransient, StatInvalidTime;
+
     static readonly object PrintLock = new();
     static readonly object ThrottleLock = new();
     static Stream StdoutStream = null!;
@@ -91,7 +98,7 @@ internal static class Program
         public bool Exists => LastModified is not null;
     }
 
-    sealed record HeroResult(int HeroId, IReadOnlyList<SkinResult> Results, List<int> FailedSlots)
+    sealed record HeroResult(int HeroId, IReadOnlyList<SkinResult> Results, List<int> FailedSlots, int? TailNext = null)
     {
         public int Failed => FailedSlots.Count;
     }
@@ -137,6 +144,7 @@ internal static class Program
             ? HttpVersion.Version20
             : HttpVersion.Version11;
 
+        _limit = threads;
         Gate = new SemaphoreSlim(threads, threads);
         StdoutStream = Console.OpenStandardOutput();
         _lastFlushMs = Environment.TickCount64;
@@ -216,7 +224,9 @@ internal static class Program
             $"\"confirm404\": {StatConfirm404}, \"final404\": {StatFinal404}, " +
             $"\"retries\": {StatRetries}, \"failed\": {StatFailed}, " +
             $"\"requested\": \"{ver}\", \"http1\": {Http1Responses}, \"http2\": {Http2Responses}, \"forbidden\": {Forbidden}, \"threads\": {threads}, \"range\": {(UseRange ? "true" : "false")}, " +
-            $"\"known\": {KnownHeroes.Count}}}");
+            $"\"refused_stream\": {StatRefused}, \"timeouts\": {StatTimeout}, \"network_errors\": {StatNetwork}, " +
+            $"\"http429\": {Stat429}, \"http408_5xx\": {StatTransient}, \"invalid_time\": {StatInvalidTime}, " +
+            $"\"final_limit\": {_limit}, \"cooldown_ms\": {_cooldownBudgetUsed}, \"known\": {KnownHeroes.Count}}}");
 
         return 0;
     }
@@ -297,7 +307,7 @@ internal static class Program
             else if (first.Failed)
             {
                 failed.Add(first.SkinId);
-                if (Volatile.Read(ref Forbidden) > 0)
+                if (_stopForLimit || Volatile.Read(ref Forbidden) > 0)
                     return new HeroResult(heroId, results, failed);
             }
 
@@ -329,7 +339,7 @@ internal static class Program
 
         // 只有确认的 404 才计入连续空槽，失败的请求不能截断续探。
         foreach (int sid in failed) maxFound = Math.Max(maxFound, sid);
-        if (maxFound >= skinStart && skinEnd - maxFound < TAIL_STOP_MISSES && skinEnd < MAX_DYNAMIC_SKIN)
+        if (!_stopForLimit && maxFound >= skinStart && skinEnd - maxFound < TAIL_STOP_MISSES && skinEnd < MAX_DYNAMIC_SKIN)
         {
             int nextSlot = skinEnd + 1;
             int consecutiveMisses = skinEnd - maxFound;
@@ -381,7 +391,8 @@ internal static class Program
                 else if (batchFailed)
                 {
                     failOnlyBatches++;
-                    if (failOnlyBatches >= 2) break;
+                    if (failOnlyBatches >= 2 && nextSlot <= MAX_DYNAMIC_SKIN)
+                        return new HeroResult(heroId, results, failed, nextSlot);
                 }
             }
         }
@@ -400,8 +411,6 @@ internal static class Program
 
         for (int attempt = 1; attempt <= RETRIES; attempt++)
         {
-            await WaitThrottleAsync();
-
             HttpResponseMessage? response = null;
             bool gateHeld = false;
 
@@ -410,9 +419,11 @@ internal static class Program
                 await Gate.WaitAsync();
                 gateHeld = true;
 
-                if (Volatile.Read(ref Forbidden) >= ForbiddenLimit)
+                // 必须在排队之后检查，否则已排队的请求会略过新出现的 429 冷却。
+                await WaitThrottleAsync();
+                if (_stopForLimit || Volatile.Read(ref Forbidden) >= ForbiddenLimit)
                 {
-                    Gate.Release();
+                    ReleaseSlot();
                     Interlocked.Increment(ref StatFailed);
                     return new SkinResult(skinId, null, Failed: true);
                 }
@@ -441,13 +452,21 @@ internal static class Program
                 else Interlocked.Increment(ref Http1Responses);
                 int status = (int)response.StatusCode;
                 if (status == 403) Interlocked.Increment(ref Forbidden);
+                if (status == 429)
+                {
+                    Interlocked.Increment(ref Stat429);
+                    Note429(response.Headers.RetryAfter);
+                    if (attempt == RETRIES) _stopForLimit = true;
+                }
+                else if (status == 408 || status is >= 500 and < 600)
+                    Interlocked.Increment(ref StatTransient);
 
                 // 极端保护：若遇 0 字节文件导致 416，去掉 Range 立即重试
                 if (status == 416 && useRange)
                 {
                     response.Dispose();
                     response = null;
-                    Gate.Release();
+                    ReleaseSlot();
                     gateHeld = false;
 
                     useRange = false;
@@ -461,19 +480,18 @@ internal static class Program
                 {
                     response.Dispose();
                     response = null;
-                    Gate.Release();
+                    ReleaseSlot();
                     gateHeld = false;
 
-                    if (attempt < RETRIES)
+                    if (!_stopForLimit && attempt < RETRIES)
                     {
-                        if (status == 429) Note429();
                         Interlocked.Increment(ref StatRetries);
                         await Task.Delay(DelayMs(attempt));
                         continue;
                     }
 
                     Interlocked.Increment(ref StatFailed);
-                    LogError($"{heroId}/{skinId}: HTTP {status} after {RETRIES} attempts");
+                    LogError($"{heroId}/{skinId}: HTTP {status} (attempt {attempt})");
                     return new SkinResult(skinId, null, Failed: true);
                 }
 
@@ -482,7 +500,7 @@ internal static class Program
                     bool stale = MayBeStaleCache(response);
                     response.Dispose();
                     response = null;
-                    Gate.Release();
+                    ReleaseSlot();
                     gateHeld = false;
 
                     // 「过期的 404」确认：首次 404 且响应可能来自
@@ -507,12 +525,13 @@ internal static class Program
                 string? etag = ReadETag(response);
                 response.Dispose();
                 response = null;
-                Gate.Release();
+                ReleaseSlot();
                 gateHeld = false;
 
                 // 200/206 但没有 Last-Modified：响应不完整，重试
                 if (lastModified is null)
                 {
+                    Interlocked.Increment(ref StatInvalidTime);
                     if (attempt < RETRIES)
                     {
                         Interlocked.Increment(ref StatRetries);
@@ -531,14 +550,25 @@ internal static class Program
             catch (Exception ex)
             {
                 response?.Dispose();
+                if (ex is OperationCanceledException)
+                {
+                    Interlocked.Increment(ref StatTimeout);
+                    NotePressure();
+                }
+                else if (ex is HttpRequestException { InnerException: HttpProtocolException { ErrorCode: 7 } }
+                         or HttpProtocolException { ErrorCode: 7 })
+                {
+                    // HTTP/2 REFUSED_STREAM：降低并行压力，原任务按正常退避策略重试。
+                    Interlocked.Increment(ref StatRefused);
+                    NotePressure();
+                }
+                else Interlocked.Increment(ref StatNetwork);
                 if (gateHeld)
                 {
-                    Gate.Release();
+                    ReleaseSlot();
                 }
 
-                // 偶发抖动/超时：等一下再试，
-                // 不要因为一次失败就把这条记录整个丢掉
-                if (attempt < RETRIES)
+                if (!_stopForLimit && attempt < RETRIES)
                 {
                     Interlocked.Increment(ref StatRetries);
                     await Task.Delay(DelayMs(attempt));
@@ -664,25 +694,68 @@ internal static class Program
         return (int)(seconds * 1000);
     }
 
-    static void Note429()
+    // 不抢占正在途中的请求。出现压力时，随请求自然结束逐步收回名额。
+    // 每轮重新初始化，不影响下一次扫描和用户指定的低并发。
+    static void ReduceLimit()
+    {
+        int next = Math.Max(128, _limit / 2);
+        if (next >= _limit) return;
+        _retire += _limit - next;
+        _limit = next;
+    }
+
+    static void ReleaseSlot()
     {
         lock (ThrottleLock)
         {
-            long until = Environment.TickCount64 + THROTTLE_MS;
-            if (until > _throttleUntilMs) _throttleUntilMs = until;
+            if (_retire > 0)
+            {
+                _retire--;
+                return;
+            }
+        }
+        Gate.Release();
+    }
+
+    static void NotePressure()
+    {
+        lock (ThrottleLock)
+        {
+            long now = Environment.TickCount64;
+            if (now - _pressureWindowStart >= 1000)
+            {
+                _pressureWindowStart = now;
+                _pressureCount = 0;
+            }
+            if (++_pressureCount == PRESSURE_THRESHOLD) ReduceLimit();
+        }
+    }
+
+    static void Note429(RetryConditionHeaderValue? retryAfter)
+    {
+        var wait = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow);
+        double delayMs = Math.Max(THROTTLE_MS, Math.Ceiling(wait?.TotalMilliseconds ?? 0));
+        lock (ThrottleLock)
+        {
+            long now = Environment.TickCount64;
+            if (_throttleUntilMs <= now) ReduceLimit();
+            double extra = delayMs - Math.Max(0, _throttleUntilMs - now);
+            if (extra <= 0) return;
+            if (_cooldownBudgetUsed + extra > MAX_COOLDOWN_MS)
+            {
+                _stopForLimit = true;
+                return;
+            }
+            _cooldownBudgetUsed += (long)extra;
+            _throttleUntilMs = now + (long)delayMs;
         }
     }
 
     static async Task WaitThrottleAsync()
     {
-        while (true)
+        while (!_stopForLimit)
         {
-            long now = Environment.TickCount64;
-            long wait;
-            lock (ThrottleLock)
-            {
-                wait = _throttleUntilMs - now;
-            }
+            long wait = Volatile.Read(ref _throttleUntilMs) - Environment.TickCount64;
             if (wait <= 0) return;
             await Task.Delay((int)Math.Min(wait, 500));
         }
@@ -756,6 +829,8 @@ internal static class Program
                 foreach (int sid in hero.FailedSlots) writer.WriteNumberValue(sid);
                 writer.WriteEndArray();
                 if (Volatile.Read(ref Forbidden) > 0) writer.WriteBoolean("restricted", true);
+                if (_stopForLimit) writer.WriteBoolean("rate_limited", true);
+                if (hero.TailNext is int next) writer.WriteNumber("tail_next", next);
             }
             writer.WriteStartArray("results");
             for (int i = 0; i < hero.Results.Count; i++)
