@@ -116,9 +116,11 @@ def main():
                     existing_names_norm.add(norm_skin_name(sname_str))
                     if skin_id == SKIN_START:
                         slot0_named = True
-                        continue
+                        # 原皮名已填而英雄名遗漏时，仍保留该条待处理记录。
+                        if str(hero_name or "").strip():
+                            continue
                     # 01+ 槽若既有皮肤名又有皮肤品质（或旧表无品质列），跳过
-                    if qual_i is None or squal_str:
+                    elif qual_i is None or squal_str:
                         continue
 
                 skins_to_open.append({
@@ -166,7 +168,8 @@ def main():
         return
 
     # 有待命名皮肤时，顺手拉一次官网皮肤名列表供人工参考
-    official_skins = fetch_official_skin_names(timeout=6)
+    needs_names = any(not skin["existing_name"] for hero in heroes for skin in hero["skins"])
+    official_skins = fetch_official_skin_names(timeout=6) if needs_names else {}
 
     # ============================================================
     # 一个英雄一个英雄处理
@@ -191,7 +194,7 @@ def main():
 
             # 计算官网皮肤名与表中已有皮肤名的差集作为人工参考（不自动填表）
             official_list = official_skins.get(hero_id)
-            if official_list:
+            if official_list and any(not skin["existing_name"] for skin in skins):
                 # 官网 skin_name 第 0 项是英雄称号（对应 00 原皮槽），
                 # 若表里 00 槽已命名（常填为英雄名或原皮），则跳过第 0 项减少误报
                 pool = official_list[1:] if hero["slot0_named"] else official_list
@@ -203,11 +206,12 @@ def main():
                     print("官网候选皮肤名参考：" + " / ".join(candidates))
 
             for skin in skins:
-                hint = (
-                    f"（已有皮肤名：{skin['existing_name']}，待填品质）"
-                    if skin.get("existing_name")
-                    else ""
-                )
+                hint = ""
+                if skin.get("existing_name"):
+                    if skin["skin_id"] == SKIN_START:
+                        hint = "（原皮已填写，待填英雄名字）"
+                    else:
+                        hint = f"（已有皮肤名：{skin['existing_name']}，待填品质）"
                 print(f"{skin['skin_id']:02d} → {skin['url']}{hint}")
 
                 # 打开浏览器前把这张海报的全画幅原图存进海报文件夹
@@ -241,4 +245,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        print(exc)
+        pause()
+        raise SystemExit(1)

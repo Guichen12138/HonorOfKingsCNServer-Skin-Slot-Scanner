@@ -48,7 +48,8 @@ internal static class XlsxParser
 {
     private static readonly XmlReaderSettings XmlSettings = new()
     {
-        DtdProcessing = DtdProcessing.Ignore,
+        DtdProcessing = DtdProcessing.Prohibit,
+        MaxCharactersInDocument = 64L * 1024 * 1024,
         IgnoreComments = true,
         IgnoreProcessingInstructions = true,
         CloseInput = false,
@@ -147,6 +148,8 @@ internal static class XlsxParser
                             lmCols[sid] = colIdx;
                     }
                 }
+                if (!lmCols.ContainsKey(0) || !skinNameCols.ContainsKey(0))
+                    throw new InvalidDataException("工作表缺少 00 槽的皮肤名或 Last-Modified 表头。");
                 sortedSkinIds = lmCols.Keys.OrderBy(k => k).ToArray();
                 continue;
             }
@@ -167,6 +170,8 @@ internal static class XlsxParser
             }
 
             string heroName = rowCells.TryGetValue(1, out var hnCell) ? hnCell.Value.Trim() : "";
+            if (heroId < 1 || heroId > 999 || heroNames.ContainsKey(heroId))
+                throw new InvalidDataException($"英雄编号异常或重复：{heroId}。");
             heroCount++;
             string resolvedHeroName = string.IsNullOrEmpty(heroName) ? $"{heroId:D3}" : heroName;
             heroNames[heroId] = resolvedHeroName;
@@ -200,6 +205,9 @@ internal static class XlsxParser
                 }
             }
         }
+
+        if (heroCount == 0)
+            throw new InvalidDataException("工作表没有包含有效 00 槽的英雄数据。");
 
         return new SheetSnapshot
         {
@@ -424,6 +432,9 @@ internal static class XlsxParser
             }
             catch { }
         }
+        if (!DateTime.TryParseExact(raw, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+                                    DateTimeStyles.None, out _))
+            throw new InvalidDataException("表格含无法识别的 Last-Modified 时间。");
         return raw;
     }
 

@@ -51,8 +51,13 @@ internal static class UpdateService
 
     public static string Sha256Hex(byte[] data) => Compat.Sha256Hex(data);
 
-    private static async Task<byte[]> GetBytesWithCancelAsync(string url, bool noCache, CancellationToken ct)
+    private static async Task<byte[]> GetBytesWithCancelAsync(
+        string url, bool noCache, CancellationToken ct, IProgress<int>? progress = null)
     {
+        // ResponseHeadersRead 只将 HttpClient.Timeout 覆盖到响应头，正文读取也要有期限。
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(Http.Timeout);
+        ct = deadline.Token;
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         if (noCache)
         {
@@ -65,6 +70,9 @@ internal static class UpdateService
             throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
         }
 
+        const int maxBytes = 32 * 1024 * 1024;
+        long total = resp.Content.Headers.ContentLength ?? -1;
+        if (total > maxBytes) throw new InvalidDataException("响应超过 32 MiB 限制。");
         using var reg = ct.Register(() => { try { resp.Dispose(); } catch { } });
         using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
         using var ms = new MemoryStream();
@@ -74,8 +82,12 @@ internal static class UpdateService
             ct.ThrowIfCancellationRequested();
             int n = await stream.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
             if (n <= 0) break;
+            if (ms.Length + n > maxBytes) throw new InvalidDataException("响应超过 32 MiB 限制。");
             ms.Write(buf, 0, n);
+            if (total > 0) progress?.Report((int)Compat.Clamp(ms.Length * 100 / total, 0L, 98L));
         }
+        ct.ThrowIfCancellationRequested();
+        if (total >= 0 && ms.Length != total) throw new InvalidDataException("下载内容不完整。");
         return ms.ToArray();
     }
 
@@ -95,7 +107,7 @@ internal static class UpdateService
         CancellationToken ct = default)
     {
         string? localHash = localBytes is not null ? Sha256Hex(localBytes) : null;
-        string? latestSha = await TryResolveLatestBranchShaAsync(ct);
+        string? latestSha = await TryResolveLatestBranchShaAsync(ct).ConfigureAwait(false);
         string refOrSha = !string.IsNullOrEmpty(latestSha) ? latestSha! : AppConfig.RepoBranch;
         long buster = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -116,9 +128,13 @@ internal static class UpdateService
             "GitHub 官方源",
             $"https://raw.githubusercontent.com/{AppConfig.RepoOwner}/{AppConfig.RepoName}/{refOrSha}/{AppConfig.ExcelFileName}?t={buster}"));
 
-        sources.Add((
-            "jsDelivr 分支源",
-            $"https://cdn.jsdelivr.net/gh/{AppConfig.RepoOwner}/{AppConfig.RepoName}@{AppConfig.RepoBranch}/{AppConfig.ExcelFileName}"));
+        // 已锁定提交时，分支缓存可能仍指向旧表，不能让它赢得竞速并标为最新提交。
+        if (string.IsNullOrEmpty(latestSha))
+        {
+            sources.Add((
+                "jsDelivr 分支源",
+                $"https://cdn.jsdelivr.net/gh/{AppConfig.RepoOwner}/{AppConfig.RepoName}@{AppConfig.RepoBranch}/{AppConfig.ExcelFileName}"));
+        }
 
         var candidates = new List<(string Label, Func<CancellationToken, Task<ExcelRemoteCheckResult>> Factory)>();
         foreach (var src in sources)
@@ -129,7 +145,8 @@ internal static class UpdateService
                 sName,
                 async token =>
                 {
-                    byte[] bytes = await GetBytesWithCancelAsync(sUrl, noCache: true, token);
+                    byte[] bytes = await GetBytesWithCancelAsync(sUrl, noCache: true, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
                     if (!XlsxParser.IsValidXlsx(bytes))
                     {
                         throw new InvalidDataException("返回内容不是有效的 xlsx 文件");
@@ -142,6 +159,7 @@ internal static class UpdateService
                         return new ExcelRemoteCheckResult(bytes, sName, latestSha, localSnapshot, IsIdenticalToLocal: true);
                     }
 
+                    token.ThrowIfCancellationRequested();
                     var snapshot = XlsxParser.Parse(bytes);
                     return new ExcelRemoteCheckResult(bytes, sName, latestSha, snapshot, IsIdenticalToLocal: false);
                 }));
@@ -164,7 +182,7 @@ internal static class UpdateService
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
             cts.CancelAfter(TimeSpan.FromSeconds(5));
             string text = await GetStringWithCancelAsync(url, cts.Token);
-            var m = Regex.Match(text, @"([0-9a-f]{40})\s+refs/heads/" + Regex.Escape(AppConfig.RepoBranch));
+            var m = Regex.Match(text, @"([0-9a-f]{40})\s+refs/heads/" + Regex.Escape(AppConfig.RepoBranch) + @"(?=[\s\0]|$)");
             if (m.Success) return m.Groups[1].Value;
             throw new InvalidDataException("未匹配到分支 HEAD SHA");
         }
@@ -178,7 +196,7 @@ internal static class UpdateService
             if (ser.DeserializeObject(json) is IDictionary<string, object> root
                 && root.TryGetValue("sha", out object? shaObj)
                 && shaObj is string sha
-                && sha.Length == 40)
+                && Regex.IsMatch(sha, "^[0-9a-fA-F]{40}$"))
             {
                 return sha;
             }
@@ -187,8 +205,8 @@ internal static class UpdateService
 
         var candidates = new List<(string Label, Func<CancellationToken, Task<string>> Factory)>
         {
-            ("gh-proxy info/refs", token => FetchInfoRefsAsync("https://gh-proxy.com/" + infoRefsPath, token)),
             ("github info/refs", token => FetchInfoRefsAsync(infoRefsPath, token)),
+            ("gh-proxy info/refs", token => FetchInfoRefsAsync("https://gh-proxy.com/" + infoRefsPath, token)),
             ("github commits api", FetchApiCommitShaAsync),
         };
 
@@ -299,16 +317,13 @@ internal static class UpdateService
             currentVer = new Version(1, 1, 0);
         }
 
-        var fromApi = await TryCheckViewerViaApiAsync(currentVer, ct);
-        if (fromApi is not null)
-        {
-            return fromApi;
-        }
-
-        return await TryCheckViewerViaAtomAsync(currentVer, ct);
+        // API 成功且未发现更新时无需重复拉取 Atom 和多个版本的附件列表。
+        var (success, update) = await TryCheckViewerViaApiAsync(currentVer, ct).ConfigureAwait(false);
+        if (success) return update;
+        return await TryCheckViewerViaAtomAsync(currentVer, ct).ConfigureAwait(false);
     }
 
-    private static async Task<ViewerUpdateInfo?> TryCheckViewerViaApiAsync(Version currentVer, CancellationToken ct)
+    private static async Task<(bool Success, ViewerUpdateInfo? Update)> TryCheckViewerViaApiAsync(Version currentVer, CancellationToken ct)
     {
         string apiUrl = $"https://api.github.com/repos/{AppConfig.RepoOwner}/{AppConfig.RepoName}/releases?per_page=30";
         try
@@ -316,10 +331,10 @@ internal static class UpdateService
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(6));
             string json = await GetStringWithCancelAsync(apiUrl, cts.Token);
-            if (string.IsNullOrWhiteSpace(json)) return null;
+            if (string.IsNullOrWhiteSpace(json)) return (false, null);
 
             var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-            if (ser.DeserializeObject(json) is not IEnumerable relList) return null;
+            if (ser.DeserializeObject(json) is not object[] relList) return (false, null);
 
             Version? bestVer = null;
             ViewerUpdateInfo? bestInfo = null;
@@ -350,7 +365,7 @@ internal static class UpdateService
                 }
             }
 
-            return bestInfo;
+            return (true, bestInfo);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -358,7 +373,7 @@ internal static class UpdateService
         }
         catch
         {
-            return null;
+            return (false, null);
         }
     }
 
@@ -482,27 +497,7 @@ internal static class UpdateService
             payload = null;
             try
             {
-                using var resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-                resp.EnsureSuccessStatusCode();
-
-                long total = resp.Content.Headers.ContentLength ?? -1L;
-                using var reg = ct.Register(() => { try { resp.Dispose(); } catch { } });
-                using var netStream = await resp.Content.ReadAsStreamAsync();
-                using var ms = new MemoryStream();
-                byte[] buf = new byte[65536];
-                long readTotal = 0;
-                int read;
-                while ((read = await netStream.ReadAsync(buf, 0, buf.Length, ct)) > 0)
-                {
-                    ms.Write(buf, 0, read);
-                    readTotal += read;
-                    if (total > 0)
-                    {
-                        progress?.Report((int)Compat.Clamp(readTotal * 100L / total, 0L, 98L));
-                    }
-                }
-
-                byte[] data = ms.ToArray();
+                byte[] data = await GetBytesWithCancelAsync(url, noCache: false, ct, progress).ConfigureAwait(false);
                 if (data.Length < 4 * 1024)
                 {
                     lastErr = new InvalidDataException("文件不完整");
@@ -528,6 +523,7 @@ internal static class UpdateService
             }
         }
 
+        ct.ThrowIfCancellationRequested();
         if (payload is null)
         {
             throw new InvalidOperationException("下载查看器更新包失败：" + (lastErr?.Message ?? "文件不完整"));

@@ -31,7 +31,8 @@ internal sealed class ViewerForm : Form
     private readonly ProgressBar _progress;
     private readonly TextBox _txtLog;
 
-    private byte[]? _pendingExcelBytes;
+    private ExcelRemoteCheckResult? _pendingExcel;
+    private string? _expectedExcelHash;
     private ViewerUpdateInfo? _pendingAppUpdate;
     private bool _busy;
 
@@ -428,7 +429,6 @@ internal sealed class ViewerForm : Form
 
         Shown += async (_, _) =>
         {
-            RefreshLocalSummary();
             if (justUpgraded)
             {
                 AppendLog($"[提示] 查看器程序已成功升级至 v{AppConfig.CurrentVersion}！");
@@ -491,35 +491,39 @@ internal sealed class ViewerForm : Form
         return string.IsNullOrEmpty(r.SkinQuality) ? r.SkinName : $"{r.SkinName} [{r.SkinQuality}]";
     }
 
-    private SheetSnapshot? RefreshLocalSummary()
+    private void ShowLocalSummary(SheetSnapshot? snap, string? error = null)
     {
-        if (IsDisposed) return null;
-        if (!File.Exists(_excelPath))
+        if (snap is null)
         {
-            _lblLocalStats.Text = "本地表格统计：本地尚未存在 hero_skin_scan.xlsx（点击「检查更新」即可拉取）";
+            _lblLocalStats.Text = error is null
+                ? "本地表格统计：本地尚未存在 hero_skin_scan.xlsx（点击「检查更新」即可拉取）"
+                : "本地表格读取异常：" + error;
             _lblLatestRecord.Text = "最近入表记录：无";
-            return null;
+            return;
         }
 
-        try
+        _lblLocalStats.Text = $"本地表格统计：共 {snap.HeroCount} 位英雄 · {snap.SkinCount} 款皮肤";
+        if (snap.LatestSkin is { } last)
         {
-            var snap = XlsxParser.Parse(_excelPath);
-            _lblLocalStats.Text = $"本地表格统计：共 {snap.HeroCount} 位英雄 · {snap.SkinCount} 款皮肤";
-            if (snap.LatestSkin is { } last)
-            {
-                string sname = FormatSkinWithQuality(last, $"{last.SkinId:D2}槽(待命名)");
-                _lblLatestRecord.Text = $"最近入表记录：{last.LastModified}  ·  {last.HeroId:D3} {last.HeroName} - {sname}";
-            }
-            else
-            {
-                _lblLatestRecord.Text = "最近入表记录：—";
-            }
-            return snap;
+            string sname = FormatSkinWithQuality(last, $"{last.SkinId:D2}槽(待命名)");
+            _lblLatestRecord.Text = $"最近入表记录：{last.LastModified}  ·  {last.HeroId:D3} {last.HeroName} - {sname}";
         }
-        catch (Exception ex)
+        else
         {
-            _lblLocalStats.Text = "本地表格读取异常：" + ex.Message;
-            return null;
+            _lblLatestRecord.Text = "最近入表记录：—";
+        }
+    }
+
+    // 统计、比对和覆盖前复核使用同一份本地内容，避免两次读表期间数据变化。
+    internal static (byte[]? Bytes, SheetSnapshot? Snapshot, string? Error) ReadLocalExcel(string path)
+    {
+        byte[] bytes;
+        try { bytes = File.ReadAllBytes(path); }
+        catch (FileNotFoundException) { return (null, null, null); }
+        try { return (bytes, XlsxParser.Parse(bytes), null); }
+        catch (Exception ex) when (ex is InvalidDataException or System.Xml.XmlException)
+        {
+            return (bytes, null, ex.Message);
         }
     }
 
@@ -529,7 +533,8 @@ internal sealed class ViewerForm : Form
         _busy = true;
         _btnCheck.Enabled = false;
         _btnApplyExcel.Enabled = false;
-        _pendingExcelBytes = null;
+        _pendingExcel = null;
+        _expectedExcelHash = null;
         _progress.Style = ProgressBarStyle.Marquee;
         SetPill("检查中……", "running");
 
@@ -539,8 +544,9 @@ internal sealed class ViewerForm : Form
         try
         {
             CancellationToken ct = _lifetimeCts.Token;
-            var localSnap = RefreshLocalSummary();
-            byte[]? localBytes = File.Exists(_excelPath) ? await Task.Run(() => File.ReadAllBytes(_excelPath), ct) : null;
+            var (localBytes, localSnap, error) = await Task.Run(() => ReadLocalExcel(_excelPath), ct);
+            if (IsDisposed || ct.IsCancellationRequested) return;
+            ShowLocalSummary(localSnap, error);
 
             var excelTask = UpdateService.FetchLatestExcelAsync(localBytes, localSnap, ct);
             var appTask = UpdateService.CheckViewerUpdateAsync(ct);
@@ -570,12 +576,18 @@ internal sealed class ViewerForm : Form
             var remote = await excelTask;
             AppendLog($"[{DateTime.Now:HH:mm:ss}] 已通过「{remote.SourceName}」获取线上表格（共 {remote.RemoteSheet.HeroCount} 位英雄 · {remote.RemoteSheet.SkinCount} 款皮肤）");
 
+            if (!remote.IsIdenticalToLocal)
+            {
+                _expectedExcelHash = localBytes is null ? null : UpdateService.Sha256Hex(localBytes);
+                _pendingExcel = remote;
+                _btnApplyExcel.Enabled = true;
+            }
             if (localSnap is null)
             {
-                _pendingExcelBytes = remote.RemoteBytes;
-                _btnApplyExcel.Enabled = true;
-                SetPill("待下载初始表", "update");
-                AppendLog("本地尚无 hero_skin_scan.xlsx，请点击上方绿色「更新本地 Excel 表格」按钮保存。");
+                SetPill(localBytes is null ? "待下载初始表" : "本地表格异常", "update");
+                AppendLog(localBytes is null
+                    ? "本地尚无 hero_skin_scan.xlsx，请点击上方绿色「更新本地 Excel 表格」按钮保存。"
+                    : "本地表格无法解析。更新将替换该文件，如需保留请先备份。");
             }
             else if (remote.IsIdenticalToLocal)
             {
@@ -584,25 +596,14 @@ internal sealed class ViewerForm : Form
             }
             else
             {
-                bool bytesDiffer = localBytes is null
-                    || !string.Equals(UpdateService.Sha256Hex(localBytes), UpdateService.Sha256Hex(remote.RemoteBytes), StringComparison.Ordinal);
                 var diff = XlsxParser.Compare(localSnap, remote.RemoteSheet);
-                if (!diff.HasAnyChange && !bytesDiffer)
+                if (!diff.HasAnyChange)
                 {
-                    SetPill(_pendingAppUpdate is not null ? "程序有更新" : "已是最新", _pendingAppUpdate is not null ? "update" : "ok");
-                    AppendLog("结论：本地 Excel 表格与仓库最新版本完全一致，暂无新皮肤更新。");
-                }
-                else if (!diff.HasAnyChange && bytesDiffer)
-                {
-                    _pendingExcelBytes = remote.RemoteBytes;
-                    _btnApplyExcel.Enabled = true;
                     SetPill("表格有微调", "update");
                     AppendLog("检测到线上 Excel 文件有非皮肤槽位的格式/备注调整，可点击「更新本地 Excel 表格」同步。");
                 }
                 else
                 {
-                    _pendingExcelBytes = remote.RemoteBytes;
-                    _btnApplyExcel.Enabled = true;
                     SetPill($"发现 {diff.TotalChangeCount} 处更新", "update");
 
                     int qualTotal = diff.QualityAdded.Count + diff.QualityChanged.Count;
@@ -680,7 +681,7 @@ internal sealed class ViewerForm : Form
 
     private void OnApplyExcelClicked(object? sender, EventArgs e)
     {
-        if (_pendingExcelBytes is null) return;
+        if (_pendingExcel is null || _busy) return;
 
         if (AppConfig.IsFileLockedByExcel(_excelPath))
         {
@@ -693,15 +694,13 @@ internal sealed class ViewerForm : Form
             return;
         }
 
-        string tmpPath = _excelPath + ".tmp";
         try
         {
-            File.WriteAllBytes(tmpPath, _pendingExcelBytes);
-            Compat.MoveOverwrite(tmpPath, _excelPath);
-
-            _pendingExcelBytes = null;
+            Compat.WriteExcelIfUnchanged(_excelPath, _pendingExcel.RemoteBytes, _expectedExcelHash);
+            ShowLocalSummary(_pendingExcel.RemoteSheet);
+            _pendingExcel = null;
+            _expectedExcelHash = null;
             _btnApplyExcel.Enabled = false;
-            RefreshLocalSummary();
             SetPill("已更新至最新", "ok");
             AppendLog($"[{DateTime.Now:HH:mm:ss}] 本地 hero_skin_scan.xlsx 已成功更新至最新版本！");
 
@@ -719,7 +718,6 @@ internal sealed class ViewerForm : Form
         }
         catch (Exception ex)
         {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             MessageBox.Show(
                 this,
                 $"写入本地表格失败：\n{ex.Message}",

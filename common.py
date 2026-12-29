@@ -8,7 +8,6 @@ hero_scan.py / skin_scan.py 共用的常量和小工具。
 
 import json
 import os
-import urllib.request
 
 
 # ============================================================
@@ -33,6 +32,7 @@ HERO_LIST_URL = "https://pvp.qq.com/web201605/js/herolist.json"
 # 默认皮肤格子：00 ~ 19（扫描器会在临近上限时自动向后续探）
 SKIN_START = 0
 SKIN_END = 19
+MAX_DYNAMIC_SKIN = 99  # 图片地址中的槽号为两位数字
 
 # 非原皮（01+ 槽）可选的 8 档皮肤品质（00 原皮槽不设品质列）
 SKIN_QUALITIES = (
@@ -45,10 +45,6 @@ SKIN_QUALITIES = (
     "勇者",
     "伴生",
 )
-
-# 国内腾讯接口直连 opener：绕过系统 HTTP 代理，避免本地代理转发开销与全局代理误走海外
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
 
 def is_priority_hero_band(hero_id):
 
@@ -109,29 +105,21 @@ def parse_header_row_full(header_row):
     skin_quality_idx = {}
     last_modified_idx = {}
 
+    fields = {"皮肤名": skin_name_idx, "皮肤品质": skin_quality_idx, "Last-Modified": last_modified_idx}
     for idx, val in enumerate(header_row):
-        if not val:
+        header = str(val or "").strip()
+        number, _, name = header.partition("-")
+        if name not in fields or not number.isdecimal():
             continue
-
-        header = str(val).strip()
-
-        if header.endswith("-皮肤名"):
-            try:
-                skin_name_idx[int(header.split("-")[0])] = idx
-            except ValueError:
-                pass
-        elif header.endswith("-皮肤品质"):
-            try:
-                sid = int(header.split("-")[0])
-                if sid > SKIN_START:
-                    skin_quality_idx[sid] = idx
-            except ValueError:
-                pass
-        elif header.endswith("-Last-Modified"):
-            try:
-                last_modified_idx[int(header.split("-")[0])] = idx
-            except ValueError:
-                pass
+        sid = int(number)
+        if sid > MAX_DYNAMIC_SKIN:
+            raise ValueError(f"表头槽号超出范围：{header}，请检查原表。")
+        if name == "皮肤品质" and sid == SKIN_START:
+            continue
+        mapping = fields[name]
+        if sid in mapping:
+            raise ValueError(f"表头重复：{header}（第 {mapping[sid]+1} 和 {idx+1} 列），请检查原表。")
+        mapping[sid] = idx
 
     return skin_name_idx, skin_quality_idx, last_modified_idx
 
@@ -196,7 +184,15 @@ def ensure_slot_columns_ordered(wb, ws, min_max_skin=SKIN_END):
     返回：(ws, schema_changed, skin_name_cols, skin_quality_cols, last_modified_cols)
     """
 
-    from copy import copy
+    from copy import copy, deepcopy
+    from openpyxl.utils.cell import get_column_letter, range_boundaries
+
+    def extend_filter(sheet, old_width, new_width):
+        if not sheet.auto_filter.ref:
+            return
+        left, top, right, bottom = range_boundaries(sheet.auto_filter.ref)
+        if left == top == 1 and right == old_width and new_width > old_width:
+            sheet.auto_filter.ref = f"A1:{get_column_letter(new_width)}{bottom}"
 
     ws.cell(row=1, column=1, value="英雄编号")
     ws.cell(row=1, column=2, value="英雄名字")
@@ -244,11 +240,14 @@ def ensure_slot_columns_ordered(wb, ws, min_max_skin=SKIN_END):
                 sq_cols[sid] = col_idx
             elif kind == "lm":
                 lm_cols[sid] = col_idx
+        extend_filter(ws, cur_max_col, len(desired))
         return ws, True, sn_cols, sq_cols, lm_cols
 
     # 3) 旧表无损迁移重排：把 01+ 的「XX-皮肤品质」列精准插到「XX-皮肤名」与「XX-Last-Modified」之间
     old_title = ws.title
-    new_ws = wb.create_sheet(title="_migrating_skins")
+    position = wb.index(ws)
+    was_active = wb.active is ws
+    new_ws = wb.create_sheet(title="_migrating_skins", index=position)
 
     # 找旧列映射：(kind, key) -> 旧 1-based 列号，以及未知附加列（若有则保留在末尾）
     known_old_cols = {1, 2} | set(sn_cols.values()) | set(sq_cols.values()) | set(lm_cols.values())
@@ -301,9 +300,27 @@ def ensure_slot_columns_ordered(wb, ws, min_max_skin=SKIN_END):
             if src.has_style:
                 dst._style = copy(src._style)
 
+    # 旧表重排也要保留行的隐藏状态和筛选。筛选列编号相对于筛选区域起始列。
+    for row_id, dims in ws.row_dimensions.items():
+        new_ws.row_dimensions[row_id] = copy(dims)
+        new_ws.row_dimensions[row_id].parent = new_ws
     new_ws.freeze_panes = ws.freeze_panes or "C2"
+    if ws.auto_filter.ref:
+        old_to_new = {old: new for new, old, _ in col_plan if old}
+        left, top, right, bottom = range_boundaries(ws.auto_filter.ref)
+        if left in old_to_new and right in old_to_new:
+            start = old_to_new[left]
+            end = len(col_plan) if right == cur_max_col else old_to_new[right]
+            new_ws.auto_filter = deepcopy(ws.auto_filter)
+            new_ws.auto_filter.ref = f"{get_column_letter(start)}{top}:{get_column_letter(end)}{bottom}"
+            for col in new_ws.auto_filter.filterColumn:
+                if left + col.colId not in old_to_new:
+                    raise ValueError("原表筛选列无法对应，已停止转换。")
+                col.colId = old_to_new[left + col.colId] - start
     wb.remove(ws)
     new_ws.title = old_title
+    if was_active:
+        wb.active = new_ws
 
     return new_ws, True, new_sn_cols, new_sq_cols, new_lm_cols
 
@@ -326,11 +343,14 @@ def fetch_herolist_data(timeout=8):
 
     """拉取官网 herolist.json 并自动处理 UTF-8/GBK 编码，失败时抛出异常"""
 
+    # 只有实际缺少名称时才需要官网 HTTP 客户端，日常扫描和保存无需加载。
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(
         HERO_LIST_URL,
         headers={"User-Agent": "Mozilla/5.0"},
     )
-    with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         content = resp.read()
 
     try:

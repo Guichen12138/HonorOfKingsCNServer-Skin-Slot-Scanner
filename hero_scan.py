@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import queue
 import random
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from common import (
     EXCEL_FILE,
     SKIN_END,
     SKIN_START,
+    MAX_DYNAMIC_SKIN,
+    parse_header_row_full,
     ensure_slot_columns_ordered,
     fetch_official_hero_names as _common_fetch_hero_names,
     is_priority_hero_band,
@@ -70,7 +73,6 @@ CS_LOG_MAX_BYTES = 1024 * 1024
 
 # 尾部自适应续探（与 C# 引擎保持一致，连续四个确认空槽后停止）
 TAIL_STOP_MISSES = 4
-MAX_DYNAMIC_SKIN = 99
 
 
 # ============================================================
@@ -372,7 +374,7 @@ def scan_hero(hero_id):
     if first["exists"]:
         results.append(first)
     elif first.get("failed"):
-        failed += 1
+        return hero_id, results, 1
     else:
         return hero_id, results, failed
 
@@ -390,11 +392,21 @@ def scan_hero(hero_id):
 # Python 多线程全量扫描（后备引擎，同样采用 00 槽命中后全并行扇出）
 # ============================================================
 
-def scan_with_python(total_heroes, audit=None, hero_ids=None):
+def scan_with_python(total_heroes, audit=None, hero_ids=None, *, confirmed_first=None):
     audit = audit or ScanAudit()
 
-    def probe(hid, sid):
-        return check_skin(hid, sid, audit=audit)
+    # 仅收取已完成的请求。每次 wait 全部未结束任务会反复注册、拆除回调。
+    ready = queue.SimpleQueue()
+    pending = {}
+
+    def submit(hid, phase, sid):
+        if phase == "first" and confirmed_first is not None:
+            fut = concurrent.futures.Future()
+            fut.set_result(confirmed_first[hid])
+        else:
+            fut = executor.submit(check_skin, hid, sid, audit=audit)
+        pending[fut] = (hid, phase, sid)
+        fut.add_done_callback(ready.put)
 
     all_results = {}
     total_failed = 0
@@ -410,7 +422,7 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
 
     def _report_progress(force=False):
         nonlocal last_print_ts, last_printed_completed
-        if completed == last_printed_completed:
+        if confirmed_first is not None or completed == last_printed_completed:
             return
         now = time.monotonic()
         if force or completed == total_heroes or (now - last_print_ts) >= 0.05:
@@ -432,7 +444,7 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
         completed += 1
         _report_progress()
 
-    def _maybe_extend_or_finish(hid, st, pending_map, exec_pool):
+    def _maybe_extend_or_finish(hid, st):
         if audit.rate_limited and not st.get("in_tail"):
             _finish_hero(hid, st)
             return
@@ -488,9 +500,9 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
         st["left"] = batch_size
         st["tail_batch"] = {}
         for sid in range(start_s, start_s + batch_size):
-            pending_map[exec_pool.submit(probe, hid, sid)] = (hid, "tail", sid)
+            submit(hid, "tail", sid)
 
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=THREADS)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8 if confirmed_first is not None else THREADS)
 
     try:
         # 第一波：并发探测所有英雄的 00 槽（活跃英雄号段优先派发，消除队尾并发饥饿）
@@ -498,87 +510,84 @@ def scan_with_python(total_heroes, audit=None, hero_ids=None):
             hero_ids if hero_ids is not None else range(HERO_START, HERO_END + 1),
             key=lambda hid: (0 if is_priority_hero_band(hid) else 1, hid),
         )
-        pending = {
-            executor.submit(probe, hero_id, SKIN_START): (hero_id, "first", SKIN_START)
-            for hero_id in ordered_hero_ids
-        }
+        for hero_id in ordered_hero_ids:
+            submit(hero_id, "first", SKIN_START)
 
         while pending:
-            done_set, _ = concurrent.futures.wait(
-                pending,
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
+            try:
+                fut = ready.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            hero_id, phase, sid = pending.pop(fut)
 
-            for fut in done_set:
-                hero_id, phase, sid = pending.pop(fut)
+            try:
+                res = fut.result()
+            except Exception:
+                res = {"hero_id": hero_id, "skin_id": sid, "exists": False, "failed": True}
+            if res.get("failed"):
+                audit.failed.add((hero_id, sid))
+            if phase == "first":
+                audit.seen.add(hero_id)
+                if not res["exists"] and not res.get("failed") and hero_id not in audit.known:
+                    # 00 槽 404：空号直接跳过
+                    skipped_heroes += 1
+                    completed += 1
+                    _report_progress()
+                    continue
 
-                try:
-                    res = fut.result()
-                except Exception:
-                    res = {"hero_id": hero_id, "skin_id": sid, "exists": False, "failed": True}
-                if res.get("failed"):
-                    audit.failed.add((hero_id, sid))
-                if phase == "first":
-                    audit.seen.add(hero_id)
+                if res.get("failed") and (audit.restricted or hero_id not in audit.known):
+                    total_failed += 1
+                    completed += 1
+                    _report_progress()
+                    continue
+                results = [res] if res["exists"] else []
+                failed = 1 if res.get("failed") else 0
 
-                if phase == "first":
-                    if not res["exists"] and not res.get("failed") and hero_id not in audit.known:
-                        # 00 槽 404：空号直接跳过
-                        skipped_heroes += 1
-                        completed += 1
-                        _report_progress()
-                        continue
+                remain_slots = range(SKIN_START + 1, audit.ends.get(hero_id, SKIN_END) + 1)
+                if not remain_slots:
+                    st = {"results": results, "failed": failed, "left": 0}
+                    hero_state[hero_id] = st
+                    _maybe_extend_or_finish(hero_id, st)
+                    continue
 
-                    if res.get("failed") and audit.restricted:
-                        total_failed += 1
-                        completed += 1
-                        _report_progress()
-                        continue
-                    results = [res] if res["exists"] else []
-                    failed = 1 if res.get("failed") else 0
+                # 00 槽命中/失败：把 01~19 槽全部并入同一线程池并发扫描
+                hero_state[hero_id] = {
+                    "results": results,
+                    "failed": failed,
+                    "left": len(remain_slots),
+                    "last_failed": 0 if failed else -1,
+                }
+                for s in remain_slots:
+                    submit(hero_id, "main", s)
+            elif phase == "main":
+                st = hero_state.get(hero_id)
+                if st is None:
+                    continue
+                if res["exists"]:
+                    st["results"].append(res)
+                elif res.get("failed"):
+                    st["failed"] += 1
+                    st["last_failed"] = max(st["last_failed"], sid)
+                st["left"] -= 1
 
-                    remain_slots = range(SKIN_START + 1, audit.ends.get(hero_id, SKIN_END) + 1)
-                    if not remain_slots:
-                        st = {"results": results, "failed": failed, "left": 0}
-                        hero_state[hero_id] = st
-                        _maybe_extend_or_finish(hero_id, st, pending, executor)
-                        continue
-
-                    # 00 槽命中/失败：把 01~19 槽全部并入同一线程池并发扫描
-                    hero_state[hero_id] = {
-                        "results": results,
-                        "failed": failed,
-                        "left": len(remain_slots),
-                        "last_failed": 0 if failed else -1,
-                    }
-                    for s in remain_slots:
-                        pending[executor.submit(probe, hero_id, s)] = (hero_id, "main", s)
-                elif phase == "main":
-                    st = hero_state.get(hero_id)
-                    if st is None:
-                        continue
-                    if res["exists"]:
-                        st["results"].append(res)
-                    elif res.get("failed"):
-                        st["failed"] += 1
-                        st["last_failed"] = max(st["last_failed"], sid)
-                    st["left"] -= 1
-
-                    if st["left"] == 0:
-                        _maybe_extend_or_finish(hero_id, st, pending, executor)
-                else:
-                    # phase == "tail"
-                    st = hero_state.get(hero_id)
-                    if st is None:
-                        continue
-                    st["tail_batch"][sid] = res
-                    st["left"] -= 1
-                    if st["left"] == 0:
-                        _maybe_extend_or_finish(hero_id, st, pending, executor)
+                if st["left"] == 0:
+                    _maybe_extend_or_finish(hero_id, st)
+            else:
+                # phase == "tail"
+                st = hero_state.get(hero_id)
+                if st is None:
+                    continue
+                st["tail_batch"][sid] = res
+                st["left"] -= 1
+                if st["left"] == 0:
+                    _maybe_extend_or_finish(hero_id, st)
 
         _report_progress(force=True)
 
     except KeyboardInterrupt:
+        if confirmed_first is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
         interrupted = True
         # 已经扫出部分结果的英雄也保留，不白跑
         for hid, st in hero_state.items():
@@ -930,6 +939,12 @@ def _load_or_create_excel():
         ws = wb.active
         ws.title = "皮肤资源"
 
+    # 防止打开了别的工作表或手动插入重复列时，把数据写到错误的位置。
+    if excel_existed:
+        _, _, lm_cols = parse_header_row_full(c.value for c in ws[1])
+        if SKIN_START not in lm_cols:
+            raise ValueError("当前工作表缺少 00-Last-Modified 表头，已保留原表，请检查工作表。")
+
     # 确保基本表头与皮肤列（00 槽无品质列，01+ 槽含「XX-皮肤品质」列）顺序完整
     (
         ws,
@@ -947,9 +962,12 @@ def _load_or_create_excel():
         if hero_id is None:
             continue
         try:
-            hero_rows[int(hero_id)] = row
-        except (TypeError, ValueError):
-            pass
+            hid = int(str(hero_id).strip())
+        except ValueError:
+            raise ValueError(f"第 {row} 行英雄编号无效，已保留原表。") from None
+        if hid in hero_rows:
+            raise ValueError(f"英雄编号 {hid:03d} 重复（第 {hero_rows[hid]} 行和第 {row} 行），已保留原表。")
+        hero_rows[hid] = row
 
     return (
         wb,
@@ -966,6 +984,22 @@ def _load_or_create_excel():
 # ============================================================
 # 主程序
 # ============================================================
+
+def _reveal_active_hero(ws, row, original_col):
+    """仅更新 00 时间非空这一种筛选，保留自定义筛选和手动隐藏。"""
+    from openpyxl.utils.cell import range_boundaries
+
+    af = ws.auto_filter
+    if not af.ref or len(af.filterColumn) != 1 or row not in ws.row_dimensions:
+        return
+    left, top, _, bottom = range_boundaries(af.ref)
+    col = af.filterColumn[0]
+    if not (top < row <= bottom and col.colId + left == original_col and col.customFilters):
+        return
+    filters = col.customFilters.customFilter
+    if len(filters) == 1 and filters[0].operator == "notEqual" and not str(filters[0].val or "").strip():
+        ws.row_dimensions[row].hidden = False
+
 
 def _valid_time(value):
     if not isinstance(value, str) or len(value) != 19:
@@ -1011,6 +1045,7 @@ def _review_results(results, audit, ws, rows, time_cols, interrupted):
             except Exception:
                 return None
 
+        recovered = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             keys = sorted(pending)
             for key, item in zip(keys, pool.map(verify, keys)):
@@ -1020,9 +1055,30 @@ def _review_results(results, audit, ws, rows, time_cols, interrupted):
                     if not valid(key, item):
                         continue
                     accepted[key] = item
+                    hid, sid = key
+                    if (sid == SKIN_START and hid not in audit.known
+                            and key in audit.failed and not results.get(hid)):
+                        recovered[hid] = item
                 elif key in previous:
                     continue
                 pending.discard(key)
+
+        # 未知英雄的 00 曾失败。复核确认上线后，从 01 开始补齐主扫描和尾部，
+        # 已确认的 00 不重复请求。复核期间限流或补扫未完成都不得报告为成功。
+        if recovered:
+            if audit.restricted:
+                pending.update((hid, SKIN_START + 1) for hid in recovered)
+            else:
+                before = audit.failed.copy()
+                extra, *_ = scan_with_python(len(recovered), audit, recovered, confirmed_first=recovered)
+                pending.update(audit.failed - before)
+                for hid, items in extra.items():
+                    for item in items:
+                        key = (hid, item["skin_id"])
+                        if valid(key, item):
+                            accepted[key] = item
+                        else:
+                            pending.add(key)
 
         # 若尾部连续两批请求失败，主扫描会提前返回。复核中找回新皮肤后，
         # 从当时的断点续探，不能把尚未请求的槽位当作连续 404。
@@ -1291,7 +1347,8 @@ def main():
         sys.exit(1)
 
     if "error" in excel_holder:
-        raise excel_holder["error"]
+        print(f"读取 Excel 失败，未写入任何变更：{excel_holder['error']}")
+        sys.exit(1)
 
     (
         wb,
@@ -1474,6 +1531,8 @@ def main():
 
                     if is_new:
                         new_records += 1
+                        if skin_id == SKIN_START:
+                            _reveal_active_hero(ws, row, time_col)
                         if skin_id == SKIN_START and hero_id not in counted_new_heroes:
                             new_heroes += 1
                             counted_new_heroes.add(hero_id)
@@ -1515,6 +1574,7 @@ def main():
             if official_name:
                 name_cell = ws.cell(row, 2)
                 name_cell.value = official_name
+                name_cell.data_type = "s"
                 name_cell.fill = cell_fill
                 auto_named += 1
 

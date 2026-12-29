@@ -90,15 +90,50 @@ namespace SkinViewer
                 return;
             }
 
-            if (File.Exists(destFileName))
+            // 重命名失败时绝不先删目标文件。保留原文件属性和内容，提示用户重试。
+            int error = Marshal.GetLastWin32Error();
+            throw new IOException("原子替换文件失败。", new System.ComponentModel.Win32Exception(error));
+        }
+
+        public static void WriteExcelIfUnchanged(string path, byte[] bytes, string? expectedHash)
+        {
+            string tmpPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                File.SetAttributes(destFileName, FileAttributes.Normal);
-                File.Delete(destFileName);
+                using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+                if (expectedHash is null)
+                {
+                    // 首次安装或下载期间若另一窗口已创建文件，禁止覆盖。
+                    File.Move(tmpPath, path);
+                    return;
+                }
+
+                // 检查与点击更新之间可能已有人编辑表格。在替换前核对当时读取的原始内容。
+                // Windows 替换目标前必须关闭读取句柄，避免把自身误判为 Excel 占用。
+                using (var current = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (!string.Equals(Sha256Hex(current), expectedHash, StringComparison.Ordinal))
+                        throw new IOException("检查更新后本地表格已变化，已保留最新文件，请重新检查更新。");
+                }
+                MoveOverwrite(tmpPath, path);
             }
-            File.Move(sourceFileName, destFileName);
+            finally
+            {
+                try { File.Delete(tmpPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
 
         public static string Sha256Hex(byte[] data)
+        {
+            using var stream = new MemoryStream(data, writable: false);
+            return Sha256Hex(stream);
+        }
+
+        private static string Sha256Hex(Stream data)
         {
             using var sha = SHA256.Create();
             byte[] hash = sha.ComputeHash(data);

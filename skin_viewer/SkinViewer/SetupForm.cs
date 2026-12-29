@@ -389,6 +389,31 @@ internal sealed class SetupForm : Form
         }
     }
 
+    internal static void InstallExcelIfNewer(string path, byte[] embeddedBytes)
+    {
+        if (AppConfig.IsFileLockedByExcel(path)) return;
+        var embedded = XlsxParser.Parse(embeddedBytes);
+        string? expectedHash = null;
+        if (File.Exists(path))
+        {
+            byte[] current = File.ReadAllBytes(path);
+            SheetSnapshot local;
+            try { local = XlsxParser.Parse(current); }
+            catch (Exception ex) when (ex is InvalidDataException or System.Xml.XmlException)
+            {
+                // 旧表无法解析时不静默覆盖，保留给用户在查看器中手动同步。
+                return;
+            }
+            int order = string.CompareOrdinal(embedded.LatestSkin?.LastModified, local.LatestSkin?.LastModified);
+            if (order < 0 || (order == 0 && embedded.SkinCount <= local.SkinCount)) return;
+            // 避免一个时间更新的旧安装包抹掉本地已有槽位。
+            foreach (var key in local.Skins.Keys)
+                if (!embedded.Skins.ContainsKey(key)) return;
+            expectedHash = Compat.Sha256Hex(current);
+        }
+        Compat.WriteExcelIfUnchanged(path, embeddedBytes, expectedHash);
+    }
+
     public static string PerformInstall(
         string targetDir,
         bool createDesktopShortcut,
@@ -439,34 +464,7 @@ internal sealed class SetupForm : Form
                 excelStream.CopyTo(ms);
                 byte[] embeddedBytes = ms.ToArray();
 
-                bool shouldWriteExcel = !File.Exists(dstExcel);
-                if (!shouldWriteExcel && !AppConfig.IsFileLockedByExcel(dstExcel))
-                {
-                    try
-                    {
-                        var localSnap = XlsxParser.Parse(dstExcel);
-                        var embeddedSnap = XlsxParser.Parse(embeddedBytes);
-                        string localLatest = localSnap.LatestSkin?.LastModified ?? "";
-                        string embLatest = embeddedSnap.LatestSkin?.LastModified ?? "";
-                        if (string.CompareOrdinal(embLatest, localLatest) > 0
-                            || (string.Equals(embLatest, localLatest, StringComparison.Ordinal)
-                                && embeddedSnap.SkinCount > localSnap.SkinCount))
-                        {
-                            shouldWriteExcel = true;
-                        }
-                    }
-                    catch
-                    {
-                        shouldWriteExcel = true;
-                    }
-                }
-
-                if (shouldWriteExcel)
-                {
-                    string tmpExcel = dstExcel + ".tmp";
-                    File.WriteAllBytes(tmpExcel, embeddedBytes);
-                    Compat.MoveOverwrite(tmpExcel, dstExcel);
-                }
+                InstallExcelIfNewer(dstExcel, embeddedBytes);
             }
         }
 

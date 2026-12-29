@@ -250,7 +250,7 @@ internal static class Program
 
     // --------------------------------------------------------
     // 扫描一个英雄：先探测 00 槽，空号直接跳过；
-    // 命中后并行探测剩余槽位（01~19），保持 512 并发全程跑满
+    // 命中后并行探测剩余槽位，共用自适应并发上限
     // --------------------------------------------------------
 
     static async Task<HeroResult> ScanHeroAsync(int heroId, int skinStart, int skinEnd)
@@ -306,9 +306,10 @@ internal static class Program
             }
             else if (first.Failed)
             {
+                // 空号区的 00 请求失败时先交给主程序复核。只有确认上线后才
+                // 继续探测余下槽，避免网络异常时每个未知编号都再派发一整排。
                 failed.Add(first.SkinId);
-                if (_stopForLimit || Volatile.Read(ref Forbidden) > 0)
-                    return new HeroResult(heroId, results, failed);
+                return new HeroResult(heroId, results, failed);
             }
 
             int remain = skinEnd > skinStart ? skinEnd - skinStart : 0;
