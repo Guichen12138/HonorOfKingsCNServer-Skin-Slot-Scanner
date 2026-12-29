@@ -52,11 +52,11 @@ internal static class UpdateService
     public static string Sha256Hex(byte[] data) => Compat.Sha256Hex(data);
 
     private static async Task<byte[]> GetBytesWithCancelAsync(
-        string url, bool noCache, CancellationToken ct, IProgress<int>? progress = null)
+        string url, bool noCache, CancellationToken ct, IProgress<int>? progress = null, TimeSpan? bodyTimeout = null)
     {
         // ResponseHeadersRead 只将 HttpClient.Timeout 覆盖到响应头，正文读取也要有期限。
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(Http.Timeout);
+        deadline.CancelAfter(bodyTimeout ?? Http.Timeout);
         ct = deadline.Token;
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         if (noCache)
@@ -71,7 +71,8 @@ internal static class UpdateService
         }
 
         const int maxBytes = 32 * 1024 * 1024;
-        long total = resp.Content.Headers.ContentLength ?? -1;
+        bool compressed = resp.Content.Headers.ContentEncoding.Count > 0;
+        long total = compressed ? -1 : (resp.Content.Headers.ContentLength ?? -1);
         if (total > maxBytes) throw new InvalidDataException("响应超过 32 MiB 限制。");
         using var reg = ct.Register(() => { try { resp.Dispose(); } catch { } });
         using var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
@@ -497,7 +498,7 @@ internal static class UpdateService
             payload = null;
             try
             {
-                byte[] data = await GetBytesWithCancelAsync(url, noCache: false, ct, progress).ConfigureAwait(false);
+                byte[] data = await GetBytesWithCancelAsync(url, noCache: false, ct, progress, TimeSpan.FromSeconds(120)).ConfigureAwait(false);
                 if (data.Length < 4 * 1024)
                 {
                     lastErr = new InvalidDataException("文件不完整");

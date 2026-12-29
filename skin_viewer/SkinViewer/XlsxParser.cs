@@ -419,6 +419,18 @@ internal static class XlsxParser
         }
     }
 
+    private static readonly string[] AcceptedLastModifiedFormats =
+    {
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy/MM/dd HH:mm:ss",
+        "yyyy-M-d H:mm:ss",
+        "yyyy/M/d H:mm:ss",
+        "yyyy-MM-dd HH:mm",
+        "yyyy/MM/dd HH:mm",
+        "yyyy-M-d H:mm",
+        "yyyy/M/d H:mm",
+    };
+
     private static string NormalizeLastModified((string Value, bool IsNumericCell) cell)
     {
         string raw = cell.Value.Trim();
@@ -432,10 +444,10 @@ internal static class XlsxParser
             }
             catch { }
         }
-        if (!DateTime.TryParseExact(raw, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
-                                    DateTimeStyles.None, out _))
-            throw new InvalidDataException("表格含无法识别的 Last-Modified 时间。");
-        return raw;
+        if (DateTime.TryParseExact(raw, AcceptedLastModifiedFormats, CultureInfo.InvariantCulture,
+                                   DateTimeStyles.None, out DateTime parsed))
+            return parsed.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        throw new InvalidDataException("表格含无法识别的 Last-Modified 时间。");
     }
 
     private static int ParseColumnIndex(string cellRef)
